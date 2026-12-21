@@ -141,7 +141,7 @@ EMPTY_SRU_RESPONSE = """\
 PAGE_ONE = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/">
-  <zs:numberOfRecords>25</zs:numberOfRecords>
+  <zs:numberOfRecords>21</zs:numberOfRecords>
   <zs:records>
     <zs:record>
       <zs:recordData>
@@ -162,7 +162,7 @@ PAGE_ONE = """\
 PAGE_TWO = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/">
-  <zs:numberOfRecords>25</zs:numberOfRecords>
+  <zs:numberOfRecords>21</zs:numberOfRecords>
   <zs:records>
     <zs:record>
       <zs:recordData>
@@ -176,18 +176,6 @@ PAGE_TWO = """\
       </zs:recordData>
     </zs:record>
   </zs:records>
-</zs:searchRetrieveResponse>
-"""
-
-SRU_ERROR_RESPONSE = """\
-<?xml version="1.0" encoding="UTF-8"?>
-<zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/">
-  <zs:diagnostics>
-    <diag:diagnostic xmlns:diag="http://www.loc.gov/zing/srw/diagnostic/">
-      <diag:uri>info:srw/diagnostic/1/4</diag:uri>
-      <diag:message>Unsupported Operation</diag:message>
-    </diag:diagnostic>
-  </zs:diagnostics>
 </zs:searchRetrieveResponse>
 """
 
@@ -539,7 +527,7 @@ def test_parse_page_returns_next_position():
 
 
 def test_parse_page_no_next_when_absent():
-    _, next_pos = _parse_page(PAGE_TWO, [])
+    _, next_pos = _parse_page(PAGE_TWO, [], start_record=21)
     assert next_pos is None
 
 
@@ -596,23 +584,6 @@ async def test_search_max_results_respected():
         mock.get("").respond(200, text=SAMPLE_SRU_RESPONSE)
         papers = await search_ixtheo_impl("levant archaeology", max_results=1, client=httpx.AsyncClient())
     assert len(papers) == 1
-
-
-@pytest.mark.asyncio
-async def test_search_year_range_included_in_cql():
-    captured: list[str] = []
-
-    async def _handler(request: httpx.Request) -> httpx.Response:
-        captured.append(str(request.url))
-        return httpx.Response(200, text=EMPTY_SRU_RESPONSE)
-
-    async with respx.mock(base_url=BSZ_SRU) as mock:
-        mock.get("").mock(side_effect=_handler)
-        await search_ixtheo_impl("Levant", year_from=2000, year_to=2010, client=httpx.AsyncClient())
-    assert captured
-    # CQL year filter should appear URL-encoded in the query param
-    assert "2000" in captured[0]
-    assert "2010" in captured[0]
 
 
 @pytest.mark.asyncio

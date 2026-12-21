@@ -21,9 +21,9 @@ K10plus member libraries.
 
 API differences from the IxTheo (BSZ SRU) adapter
 --------------------------------------------------
-- CQL index: ``pica.all=`` (all indexed fields) instead of ``title all``.
-  K10plus CQL indices use the ``pica.`` prefix (``pica.tit``, ``pica.per``,
-  ``pica.jah`` for year, ``pica.all`` for all fields).
+- CQL index: ``pica.all=`` (all indexed fields) instead of ``pica.tit=``.
+  Year bounds use ``pica.jhr`` on both servers; ``pica.jah`` takes no ranges
+  (see ``utils/sru.py``).
 - Author subfield codes: K10plus records without a GND authority link use
   lowercase subfield codes ``a`` (family) / ``d`` (given) instead of the
   uppercase ``A`` / ``D`` used in GND-linked records. Both variants are
@@ -71,6 +71,7 @@ from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
+from ..utils.sru import build_cql, fold, in_year_range, parse_response, record_text
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +83,6 @@ _USER_AGENT = f"dao-paper-search-mcp/0.1 (+https://github.com/leiverkus/dao-pape
 _PAGE_SIZE = 20
 _MAX_PAGES = 3
 
-_SRU_NS = {"zs": "http://www.loc.gov/zing/srw/"}
 _PICA_NS = {"pica": "info:srw/schema/5/picaXML-v1.0"}
 
 _ISO3_TO_2: dict[str, str] = {
@@ -240,12 +240,11 @@ def _extract_venue(record: ET.Element) -> Venue | None:
 def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     title = _extract_title(record)
     authors = _extract_authors(record)
-    subjects = _pica_all_subfields(record, "044K", "a")
     abstract_parts = _pica_all_subfields(record, "047I", "a")
     abstract = abstract_parts[0] if abstract_parts else None
 
     if tokens:
-        haystack = " ".join([title, abstract or "", " ".join(subjects), " ".join(authors)]).lower()
+        haystack = record_text(record)
         if not all(tok in haystack for tok in tokens):
             return None
 
@@ -298,31 +297,18 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
 def _parse_page(
     xml_text: str,
     tokens: list[str],
+    *,
+    cql: str = "",
+    start_record: int = 1,
 ) -> tuple[list[DAOPaper], int | None]:
-    root = ET.fromstring(xml_text)
-    matches: list[DAOPaper] = []
+    """Parse one SRU response page.
 
-    records_el = root.find("zs:records", _SRU_NS)
-    if records_el is None:
-        return matches, None
-
-    for zs_record in records_el.findall("zs:record", _SRU_NS):
-        record_data = zs_record.find("zs:recordData", _SRU_NS)
-        if record_data is None:
-            continue
-        pica_record = record_data.find("pica:record", _PICA_NS)
-        if pica_record is None:
-            continue
-        paper = _record_to_paper(pica_record, tokens)
-        if paper is not None:
-            matches.append(paper)
-
-    next_pos_el = root.find("zs:nextRecordPosition", _SRU_NS)
-    next_pos: int | None = None
-    if next_pos_el is not None and next_pos_el.text and next_pos_el.text.strip().isdigit():
-        next_pos = int(next_pos_el.text.strip())
-
-    return matches, next_pos
+    Returns ``(matches, next_start_record)``; the latter is ``None`` when no
+    further records exist. Raises when the server refused the query.
+    """
+    records, next_pos = parse_response(xml_text, service="K10plus SRU", cql=cql, start_record=start_record)
+    papers = [_record_to_paper(record, tokens) for record in records]
+    return [p for p in papers if p is not None], next_pos
 
 
 async def search_gnomon_impl(
@@ -334,16 +320,8 @@ async def search_gnomon_impl(
     client: httpx.AsyncClient | None = None,
 ) -> list[DAOPaper]:
     """Search Gnomon / K10plus via SRU (picaxml). Injectable ``client`` for tests."""
-    tokens = [t for t in re.split(r"\s+", query.strip().lower()) if t]
-
-    # K10plus CQL: pica.all searches all indexed fields; pica.jah for year range.
-    cql = f'pica.all="{query}"'
-    if year_from is not None and year_to is not None:
-        cql += f" and pica.jah>={year_from} and pica.jah<={year_to}"
-    elif year_from is not None:
-        cql += f" and pica.jah>={year_from}"
-    elif year_to is not None:
-        cql += f" and pica.jah<={year_to}"
+    tokens = fold(query).split()
+    cql = build_cql("pica.all", query, year_from, year_to)
 
     log.info("gnomon.search query=%r cql=%r max_results=%d", query, cql, max_results)
 
@@ -363,7 +341,10 @@ async def search_gnomon_impl(
             }
             r = await c.get(K10PLUS_SRU, params=params, headers=headers, timeout=HTTP_TIMEOUT)
             r.raise_for_status()
-            page_matches, next_pos = _parse_page(r.text, tokens)
+            page_matches, next_pos = _parse_page(r.text, tokens, cql=cql, start_record=start_record)
+            # The server's year index is broader than 011@/a for undated and
+            # multi-year records; the year we print must be in range.
+            page_matches = [p for p in page_matches if in_year_range(p.year, year_from, year_to)]
             matches.extend(page_matches)
             log.info(
                 "gnomon.search page=%d start=%d new=%d total=%d next=%s",
@@ -378,6 +359,12 @@ async def search_gnomon_impl(
             if next_pos is None:
                 break
             start_record = next_pos
+        else:
+            log.warning(
+                "gnomon.search stopped after %d pages with %d matches; the server has more hits",
+                _MAX_PAGES,
+                len(matches),
+            )
         return matches[:max_results]
 
     if client is not None:
@@ -407,8 +394,14 @@ def register(mcp: MCPServer) -> None:
         schema). Gnomon content is fully integrated into the K10plus union
         catalogue (~200M records, Bavarian Library Network + GBV). The SRU
         endpoint searches all indexed fields (``pica.all=``) with optional
-        server-side year filtering (``pica.jah``). Client-side AND-of-tokens
-        matching is applied additionally.
+        server-side year filtering (``pica.jhr``); records without a year are
+        then left out. Records whose title, author, series, subject and
+        abstract fields do not contain every search term are dropped.
+
+        Results are newest first, and at most the first 60 server hits are
+        examined, so use specific terms or a year range for broad topics. An
+        empty list means no match among the examined records. A refused query
+        or an unreachable server is reported as an error instead.
 
         Records carry structured PICA+ metadata: DOIs, authors with optional
         GND authority links, journal/series/publisher information, and

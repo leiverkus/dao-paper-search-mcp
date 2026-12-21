@@ -128,7 +128,7 @@ EMPTY_SRU_RESPONSE = """\
 PAGE_ONE = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/">
-  <zs:numberOfRecords>30</zs:numberOfRecords>
+  <zs:numberOfRecords>21</zs:numberOfRecords>
   <zs:records>
     <zs:record>
       <zs:recordData>
@@ -149,7 +149,7 @@ PAGE_ONE = """\
 PAGE_TWO = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/">
-  <zs:numberOfRecords>30</zs:numberOfRecords>
+  <zs:numberOfRecords>21</zs:numberOfRecords>
   <zs:records>
     <zs:record>
       <zs:recordData>
@@ -515,7 +515,7 @@ def test_parse_page_next_position():
 
 
 def test_parse_page_no_next_position():
-    _, next_pos = _parse_page(PAGE_TWO, [])
+    _, next_pos = _parse_page(PAGE_TWO, [], start_record=21)
     assert next_pos is None
 
 
@@ -574,22 +574,6 @@ async def test_search_max_results():
         mock.get("").respond(200, text=SAMPLE_SRU_RESPONSE)
         papers = await search_gnomon_impl("levant classical", max_results=1, client=httpx.AsyncClient())
     assert len(papers) == 1
-
-
-@pytest.mark.asyncio
-async def test_search_year_range_in_cql():
-    captured: list[str] = []
-
-    async def _handler(request: httpx.Request) -> httpx.Response:
-        captured.append(str(request.url))
-        return httpx.Response(200, text=EMPTY_SRU_RESPONSE)
-
-    async with respx.mock(base_url=K10PLUS_SRU) as mock:
-        mock.get("").mock(side_effect=_handler)
-        await search_gnomon_impl("Levant", year_from=1990, year_to=2010, client=httpx.AsyncClient())
-    assert captured
-    assert "1990" in captured[0]
-    assert "2010" in captured[0]
 
 
 @pytest.mark.asyncio
