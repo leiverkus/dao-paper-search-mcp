@@ -33,6 +33,7 @@ class FakeServer:
         self.deleted: dict[int, str] = {}  # id: day of deletion
         self.requests: list[dict[str, str]] = []
         self.fail_after: int | None = None  # requests to answer before failing
+        self.maintenance_after: int | None = None  # requests to answer before sending a web page
         self.expired_tokens = False
         self.announce = 0  # records announced in excess of those delivered
         self.hold_after: int | None = None  # requests to answer before holding back the others
@@ -56,6 +57,8 @@ class FakeServer:
         self.requests.append(params)
         if self.fail_after is not None and len(self.requests) > self.fail_after:
             return httpx.Response(503)
+        if self.maintenance_after is not None and len(self.requests) > self.maintenance_after:
+            return httpx.Response(200, text="<html><body>Maintenance</body></html>")
         if self.hold_after is not None and len(self.requests) > self.hold_after:
             await self.released.wait()
         token = params.get("resumptionToken")
@@ -286,6 +289,25 @@ async def test_failed_update_is_visible_in_the_result(server, oai_cache_dir) -> 
     server.fail_after = None
     _age(oai_cache_dir, 660)
     assert [p.verification_note for p in await search_propylaeum_impl("rom")] == [None] * 5
+
+
+async def test_maintenance_page_is_not_an_update_without_changes(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    server.requests.clear()
+    server.maintenance_after = 0
+    _age(oai_cache_dir, 3 * _DAY)
+    for paper in await search_propylaeum_impl("rom"):
+        assert "could not be updated" in (paper.verification_note or "")
+
+
+async def test_maintenance_page_does_not_end_the_harvest(server) -> None:
+    server.maintenance_after = 1
+    with pytest.raises(UpstreamError, match="not an OAI-PMH record list"):
+        await search_propylaeum_impl("rom")
+    server.maintenance_after = None
+    server.requests.clear()
+    assert len(await search_propylaeum_impl("rom")) == 5
+    assert server.requests[0].get("resumptionToken") == "offset=2"  # resumed
 
 
 async def test_cut_and_outdated_list_says_both(server, oai_cache_dir) -> None:

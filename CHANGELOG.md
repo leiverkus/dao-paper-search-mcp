@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A mistyped `collection` is reported as an error instead of `[]`.
 - The docstring of `search_openedition` named *Semitica* and *Topoi*, which its server
   does not have.
+- **A maintenance page sent with HTTP 200 passed for an empty result or the end of the
+  list** in `search_openedition`, `search_propylaeum`, `search_iaa` and `search_arxiv`. It is
+  now an error.
+- The 40 seconds for reading part of an OpenEdition set are now a limit. A request that was
+  already running could exceed them by up to 30 seconds.
+- **DOIs with characters such as `#`, `?` or `<` gave broken links**, in citations and in
+  `landing_page_url`. They are now percent-encoded there. In the other direction, a DOI taken
+  from an encoded URL is decoded, so that `search_crossref` finds
+  `https://doi.org/10.…/…%23…`.
 
 ## [1.2.1] - 2026-12-21
 

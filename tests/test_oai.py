@@ -5,13 +5,16 @@ OpenEdition's ``journals`` set is the only list that is still read in part.
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import httpx
 import pytest
 import respx
 
 from dao_paper_search_mcp.adapters import openedition
 from dao_paper_search_mcp.adapters.openedition import OPENEDITION_OAI, search_openedition_impl
-from dao_paper_search_mcp.errors import describe_failure
+from dao_paper_search_mcp.errors import UpstreamError, describe_failure
 from dao_paper_search_mcp.utils.oai import IncompleteSearchError
 
 _DC = 'xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/"'
@@ -88,11 +91,22 @@ async def test_complete_list_without_a_match_is_empty() -> None:
     assert await search_openedition_impl("xyzzy") == []
 
 
+def _slow_after_first_page(*years: int) -> None:
+    """The first page comes at once, the next one much later than the budget allows."""
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        if "resumptionToken" in request.url.params:
+            await asyncio.sleep(30)
+        return httpx.Response(200, text=_page(*years, token="t"))
+
+    respx.get(OPENEDITION_OAI).mock(side_effect=answer)
+
+
 @pytest.mark.parametrize("query", [{"query": "levant", "year_from": 2024}, {"query": "xyzzy"}])
 @respx.mock
 async def test_no_match_in_part_of_the_list_is_an_error(query, monkeypatch) -> None:
-    monkeypatch.setattr(openedition, "_BUDGET_SECONDS", -1.0)
-    respx.get(OPENEDITION_OAI).respond(200, text=_page(1980, token="t"))
+    monkeypatch.setattr(openedition, "_BUDGET_SECONDS", 0.2)
+    _slow_after_first_page(1980)
     with pytest.raises(IncompleteSearchError) as info:
         await search_openedition_impl(**query)
     text = describe_failure(info.value) or ""
@@ -102,8 +116,50 @@ async def test_no_match_in_part_of_the_list_is_an_error(query, monkeypatch) -> N
 
 @respx.mock
 async def test_matches_in_part_of_the_list_say_so(monkeypatch) -> None:
-    monkeypatch.setattr(openedition, "_BUDGET_SECONDS", -1.0)
-    respx.get(OPENEDITION_OAI).respond(200, text=_page(1980, 2024, token="t"))
+    monkeypatch.setattr(openedition, "_BUDGET_SECONDS", 0.2)
+    _slow_after_first_page(1980, 2024)
     papers = await search_openedition_impl("levant", year_from=2024)
     assert [p.year for p in papers] == [2024]
     assert "only 2 of 7000 records were searched" in (papers[0].verification_note or "")
+
+
+@respx.mock
+async def test_budget_ends_a_running_request(monkeypatch) -> None:
+    monkeypatch.setattr(openedition, "_BUDGET_SECONDS", 0.2)
+
+    async def never(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, text=_page(2024))
+
+    respx.get(OPENEDITION_OAI).mock(side_effect=never)
+    began = time.monotonic()
+    with pytest.raises(IncompleteSearchError, match="only 0 of an unknown number"):
+        await search_openedition_impl("levant", year_from=2024)
+    assert time.monotonic() - began < 5
+
+
+_NOT_OAI = [
+    "<html><body><h1>Maintenance</h1></body></html>",
+    '<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><responseDate>2026-12-21</responseDate></OAI-PMH>',
+]
+
+
+@pytest.mark.parametrize("answer", _NOT_OAI)
+@respx.mock
+async def test_answer_without_a_record_list_is_an_error(answer) -> None:
+    respx.get(OPENEDITION_OAI).respond(200, text=answer)
+    with pytest.raises(UpstreamError, match="not an OAI-PMH record list"):
+        await search_openedition_impl("levant")
+
+    # The first page was fine: its papers must not pass for the whole list.
+    pages = [httpx.Response(200, text=_page(1980, token="t")), httpx.Response(200, text=answer)]
+    respx.get(OPENEDITION_OAI).mock(side_effect=pages)
+    with pytest.raises(UpstreamError, match="not an OAI-PMH record list"):
+        await search_openedition_impl("levant")
+
+
+@respx.mock
+async def test_no_records_match_is_an_empty_result() -> None:
+    answer = '<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><error code="noRecordsMatch"/></OAI-PMH>'
+    respx.get(OPENEDITION_OAI).respond(200, text=answer)
+    assert await search_openedition_impl("levant", year_from=2024) == []

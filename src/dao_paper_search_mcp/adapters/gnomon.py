@@ -70,7 +70,7 @@ from mcp.server.mcpserver import MCPServer
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 from ..utils.sru import build_cql, fold, in_year_range, parse_response, record_text
 
 log = logging.getLogger(__name__)
@@ -261,7 +261,7 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     else:
         return None
 
-    landing_url: str | None = f"https://doi.org/{doi}" if doi else None
+    landing_url: str | None = doi_url(doi) if doi else None
 
     identifiers = Identifiers(doi=doi)
     audit = Audit(primary_source=True, aggregator=False, warn_marker=False)

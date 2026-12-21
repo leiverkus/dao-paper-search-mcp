@@ -39,7 +39,7 @@ from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 
 log = logging.getLogger(__name__)
 
@@ -174,7 +174,7 @@ def _record_to_paper(record: Mapping[str, Any]) -> DAOPaper | None:
 
     if doi:
         doi_or_id = doi
-        landing_page_url = f"https://doi.org/{doi}"
+        landing_page_url = doi_url(doi)
     else:
         doi_or_id = f"epmc:{epmc_id}"
         landing_page_url = f"https://europepmc.org/article/PPR/{epmc_id}"

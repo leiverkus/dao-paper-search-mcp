@@ -22,6 +22,7 @@ from dao_paper_search_mcp.adapters.arxiv import (
     _parse_atom,
     search_arxiv_impl,
 )
+from dao_paper_search_mcp.errors import UpstreamError
 from dao_paper_search_mcp.models import DAOPaper, PublicationStatus
 
 # Realistic atom feed with two entries: one DOI-bearing (post-journal)
@@ -226,3 +227,9 @@ async def test_search_arxiv_impl_query_and_year_forwarded() -> None:
     assert "submittedDate" in sent_url
     assert "2020" in sent_url
     assert "2024" in sent_url
+
+
+def test_parse_atom_rejects_other_answers() -> None:
+    with pytest.raises(UpstreamError, match="not a result list"):
+        _parse_atom("<html><body>Maintenance</body></html>")
+    assert _parse_atom('<feed xmlns="http://www.w3.org/2005/Atom"/>') == []

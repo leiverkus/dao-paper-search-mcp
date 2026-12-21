@@ -40,7 +40,7 @@ from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 
 log = logging.getLogger(__name__)
 
@@ -191,7 +191,7 @@ def _work_to_paper(work: Mapping[str, Any]) -> DAOPaper | None:
     # in this codebase: ``"openalex:W123"`` when no DOI, else the raw DOI.
     if doi:
         doi_or_id = doi
-        landing_page_url = f"https://doi.org/{doi}"
+        landing_page_url = doi_url(doi)
     else:
         doi_or_id = f"openalex:{openalex_id}"
         landing_page_url = f"https://openalex.org/{openalex_id}"

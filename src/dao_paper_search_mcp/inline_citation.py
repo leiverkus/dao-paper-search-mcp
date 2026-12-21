@@ -34,6 +34,7 @@ import re
 from urllib.parse import urlparse
 
 from .models import Audit, Identifiers, InlineCitation, Venue
+from .utils.doi import doi_url
 
 _FAMILY_NAME_RE = re.compile(r"^([^,]+),")  # "Cohen, R." -> "Cohen"
 _TITLE_MAX_LEN = 60  # truncation threshold for the domain-title form (v2)
@@ -260,7 +261,7 @@ def build_bibliography_line(
         line += "."
 
     if doi:
-        line += f" DOI: [{doi}](https://doi.org/{doi})"
+        line += f" DOI: [{doi}]({doi_url(doi)})"
     elif primary_url:
         label = _shorten_url_for_label(primary_url)
         line += f" URL: [{label}]({primary_url})"
@@ -339,7 +340,7 @@ def _pick_primary_url(
     DOI is present, so doi.org always wins when both exist.
     """
     if identifiers.doi:
-        return f"https://doi.org/{identifiers.doi}"
+        return doi_url(identifiers.doi)
     if identifiers.openalex_id:
         return f"https://openalex.org/{identifiers.openalex_id}"
     if identifiers.zenon_id:

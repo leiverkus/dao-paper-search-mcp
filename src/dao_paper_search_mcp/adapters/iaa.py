@@ -36,7 +36,7 @@ from ..errors import UpstreamError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 from ..utils.oai_index import OaiList, search_index
 
 log = logging.getLogger(__name__)
@@ -300,7 +300,7 @@ def _record_to_paper(record: ET.Element, tokens: list[str], volume_years: Volume
     if doi:
         doi_or_id = doi
         if not landing_url:
-            landing_url = f"https://doi.org/{doi}"
+            landing_url = doi_url(doi)
     elif iaa_pub_id:
         doi_or_id = f"iaa:{iaa_pub_id}"
     else:

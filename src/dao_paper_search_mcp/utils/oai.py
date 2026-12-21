@@ -13,8 +13,8 @@ is therefore checked here, on the parsed records.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -75,9 +75,15 @@ def record_id(record: ET.Element) -> str:
 
 
 def read_page(xml_text: str, service: str) -> Page:
-    """Split a ``ListRecords`` response into its records, deleted ones included."""
+    """Split a ``ListRecords`` response into its records, deleted ones included.
+
+    Only ``noRecordsMatch`` stands for an empty list. Any other answer without
+    ``ListRecords``, such as a maintenance page sent with HTTP 200, is an error.
+    """
     root = ET.fromstring(xml_text)
     raise_for_oai_error(root, service)
+    if root.find("oai:ListRecords", _NS) is None and root.find("oai:error", _NS) is None:
+        raise UpstreamError(f"{service} sent an answer that is not an OAI-PMH record list.")
     token_el = root.find("oai:ListRecords/oai:resumptionToken", _NS)
     size = token_el.get("completeListSize", "") if token_el is not None else ""
     return Page(
@@ -129,6 +135,7 @@ async def harvest(
 
     Without a year filter at most ``max_pages`` pages are read. With one, most
     records on a page are discarded, so only the time budget limits the search.
+    A request still running when the budget ends is given up.
 
     An empty list is returned only if the whole list was read. Otherwise
     ``IncompleteSearchError`` is raised, and papers found in part of a list say
@@ -136,12 +143,17 @@ async def harvest(
     """
     by_year = year_from is not None or year_to is not None
     params = list_records_params(set_spec, None if year_from is None else f"{year_from:04d}-01-01")
-    deadline = time.monotonic() + budget_seconds
+    clock = asyncio.get_running_loop()
+    deadline = clock.time() + budget_seconds
     matches: list[DAOPaper] = []
     total: int | None = None
     pages = read = 0
     while True:
-        r = await client.get(url, params=params, headers=headers, timeout=timeout)
+        try:
+            async with asyncio.timeout_at(deadline):
+                r = await client.get(url, params=params, headers=headers, timeout=timeout)
+        except TimeoutError:
+            break
         r.raise_for_status()
         page = read_page(r.text, service)
         pages += 1
@@ -161,7 +173,7 @@ async def harvest(
                         f"{SEE_THE_REST}"
                     )
             return found
-        if len(matches) >= max_results or time.monotonic() > deadline or (not by_year and pages >= max_pages):
+        if len(matches) >= max_results or clock.time() > deadline or (not by_year and pages >= max_pages):
             break
         params = next_page_params(page.token)
 

@@ -8,11 +8,15 @@ this module centralises that to keep normalisation consistent and to
 make case-insensitive dedupe keys reliable.
 
 The normalised form is lower-case, prefix-free, and starts with ``10.``.
+Percent-encoding belongs to URLs, not to DOIs: it is undone when a DOI is
+taken from a URL, and ``doi_url`` applies it when a link is built.
 Any input that does not resolve to that form is treated as missing
 (``None``).
 """
 
 from __future__ import annotations
+
+from urllib.parse import quote, unquote
 
 _PREFIXES: tuple[str, ...] = (
     "https://doi.org/",
@@ -42,8 +46,19 @@ def normalize_doi(value: str | None) -> str | None:
     for prefix in _PREFIXES:
         if lowered.startswith(prefix):
             s = s[len(prefix) :]
+            if prefix != "doi:":  # the others are URIs
+                s = unquote(s)
             lowered = s.lower()
             break
     if not lowered.startswith("10."):
         return None
     return lowered
+
+
+def doi_url(doi: str) -> str:
+    """Return the resolver link for a normalised DOI.
+
+    A suffix may contain characters such as ``#``, ``?``, ``<`` or ``%``,
+    which would end or break the URL.
+    """
+    return "https://doi.org/" + quote(doi, safe="/:;()!$&'*,=@+")
