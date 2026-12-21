@@ -14,7 +14,7 @@ uv run pytest -m "not live"   # what CI runs — mocked, deterministic
 uv run pytest -v              # everything, including the live verification suite (hits real upstream APIs)
 ```
 
-Two files carry `@pytest.mark.live`. `tests/test_sru_live.py` checks that the BSZ and K10plus servers still accept the queries of `search_ixtheo` and `search_gnomon`, which mocks cannot notice. `tests/test_verification_suite.py` exercises five frozen reference fingerprints plus one negative test against the actual Zenon/IAA/Crossref/etc. backends. Skip both in CI to keep the pipeline deterministic; run them locally before releases.
+Three files carry `@pytest.mark.live`. `tests/test_sru_live.py` checks that the BSZ and K10plus servers still accept the queries of `search_ixtheo` and `search_gnomon`, which mocks cannot notice. `tests/test_adapters_live.py` does the same for bioRxiv, arXiv and the OAI-PMH adapters. `tests/test_verification_suite.py` exercises five frozen reference fingerprints plus one negative test against the actual Zenon/IAA/Crossref/etc. backends. Skip them in CI to keep the pipeline deterministic; run them locally before releases.
 
 ## Lint and format
 

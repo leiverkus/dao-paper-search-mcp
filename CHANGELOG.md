@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-21
+
+Patch release: several tools returned `[]`, or records from the wrong years, where the
+real result was hits or an error. **Negative findings from `search_ixtheo` and
+`search_biorxiv`, from `search_gnomon` with a year filter, and any year-filtered result
+from `search_iaa`, `search_propylaeum` or `search_openedition` obtained with 1.2.0 or
+earlier should be repeated.** Tool names, arguments and response schemas are unchanged.
+
 ### Fixed
 
 - **`search_ixtheo` always returned `[]`.** It sent `title all "…"`, which the BSZ
@@ -34,7 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`search_iaa`, `search_propylaeum`, `search_openedition`) and Europe PMC errors
   (`search_biorxiv`) are now raised. `resolve_author` says so when Wikidata or GND
   could not be queried, instead of "No match".
-
 - **`search_biorxiv` always returned `[]`.** It looked for the server name in
   `journalTitle`, which Europe PMC does not send for preprints. The query is now
   restricted to bioRxiv and medRxiv on the server (`PUBLISHER:`), and the name is read
