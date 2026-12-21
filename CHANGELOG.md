@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`search_propylaeum` and `search_iaa` search their whole catalogue**, and
+  `search_openedition` whole journals. The servers cannot search, and reading all records
+  takes longer than a tool call may last. The records are now read once into a local index
+  (SQLite, in the user's cache directory; `DAO_PAPER_SEARCH_CACHE_DIR` sets another one)
+  and updated once a day. Works from 2013 to 2023 in PropylaeumDOK, so far mostly out of
+  reach, are found.
+- `search_openedition` accepts several journals, e.g. `"journals:syria,journals:rhr"`.
+- `search_iaa` knows the collections `"iaa-reports"` and `"qadum"`.
+
+### Changed
+
+- **The first search of a catalogue takes longer.** After 40 seconds the tools report an
+  error with the progress and the time to wait. The harvest goes on in the background, and
+  is resumed if the server is stopped in between.
+- **`search_iaa` searches all series by default**, no longer only ʿAtiqot, which was the
+  default because the others took too long.
+- Results from the index are sorted by year, newest first, no longer by date of upload.
+- If there are more matches than `max_results`, `verification_note` says how many. Until now
+  nothing showed that a list was cut. An index search leaves out the oldest papers.
+- If the daily update fails, results come from the older index and give its date in
+  `verification_note`. If nothing matches in it, that is an error.
+
+### Fixed
+
+- **Searches without a year returned `[]` although only 300 records had been read.**
+  `search_openedition` now reports an error in that case, and results from a part of a set
+  say in `verification_note` how much was searched.
+- `search_iaa` takes the year of *Qadum* articles from the portal's volume list. Some
+  articles of volume 1 (2025) carry a date in 2024.
+- A mistyped `collection` is reported as an error instead of `[]`.
+- The docstring of `search_openedition` named *Semitica* and *Topoi*, which its server
+  does not have.
+
 ## [1.2.1] - 2026-12-21
 
 Patch release: several tools returned `[]`, or records from the wrong years, where the

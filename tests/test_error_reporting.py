@@ -6,6 +6,8 @@ text is passed on, so calling the adapters directly would prove nothing.
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 import respx
@@ -20,6 +22,7 @@ from dao_paper_search_mcp.adapters.propylaeum import PROPYLAEUM_OAI, search_prop
 from dao_paper_search_mcp.errors import UpstreamError, describe_failure
 from dao_paper_search_mcp.resolvers.wikidata_author import GND_LOOKUP, WIKIDATA_SPARQL, resolve_author_impl
 from dao_paper_search_mcp.server import PaperSearchServer, mcp
+from dao_paper_search_mcp.utils import oai_index
 
 from .test_sru import DIAGNOSTIC, ZERO_HITS
 
@@ -123,12 +126,24 @@ async def test_oai_error_raises(search, url) -> None:
         await search("Negev")
 
 
-@pytest.mark.parametrize(("search", "url"), OAI_ADAPTERS)
 @respx.mock
-async def test_oai_no_records_match_is_empty(search, url) -> None:
-    respx.get(IAA_VOLUMES.format(series="atiqot")).respond(200, text=ATIQOT_VOLUMES)
-    respx.get(url).respond(200, text=_oai_error("noRecordsMatch"))
-    assert await search("Negev") == []
+async def test_oai_no_records_match_is_empty() -> None:
+    respx.get(OPENEDITION_OAI).respond(200, text=_oai_error("noRecordsMatch"))
+    assert await search_openedition_impl("Negev") == []
+
+
+@respx.mock
+async def test_index_under_construction_is_explained(monkeypatch) -> None:
+    async def slow(_: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(oai_index, "WAIT_SECONDS", 0.05)
+    respx.get(PROPYLAEUM_OAI).mock(side_effect=slow)
+    is_error, text = await _call("search_propylaeum", query="Negev")
+    assert is_error
+    assert "the local index is still being built" in text
+    assert "not an empty result" in text
 
 
 @respx.mock

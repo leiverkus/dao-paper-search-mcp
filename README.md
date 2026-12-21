@@ -39,7 +39,7 @@ The DAO-specific sources (Zenon DAI, IAA Publications, ADAJ) are the original ra
 |---|---|---|
 | `search_propylaeum` | PropylaeumDOK — FID Altertumswissenschaften OA repository (UB Heidelberg); classical archaeology, ancient history, Near East, Levant; multilingual DE/EN/IT/FR | implemented |
 | `search_ixtheo` | IxTheo — Index Theologicus (UB Tübingen); theology, biblical studies, church history | implemented |
-| `search_openedition` | OpenEdition — ~600 French SSH journals + books incl. *Syria*, *Semitica*, *Yod*, *Topoi* (OAI-PMH, CC0); multilingual FR/EN | implemented |
+| `search_openedition` | OpenEdition — ~600 French SSH journals + books incl. *Syria*, *Revue des études anciennes*, *Yod* (OAI-PMH, CC0); multilingual FR/EN | implemented |
 | `search_gnomon` | Gnomon Bibliographische Datenbank (via K10plus SRU) — classical studies bibliography | implemented |
 | `search_perse` | Persée — French humanities journals (SPARQL backend) | planned |
 | `search_tocs_in` | TOCS-IN — Toronto Classics journal tables of contents | planned |
@@ -90,6 +90,7 @@ Then update `~/.config/opencode/agent/research.md` to route Levant/IAA/DoA-Jorda
 | `CORE_API_KEY` | **yes** (for `search_core`) | — | Bearer token for the CORE v3 API. Register free at [core.ac.uk/services/api](https://core.ac.uk/services/api). Without it `search_core` raises an error on every call. |
 | `DAO_PAPER_SEARCH_CONTACT_EMAIL` | no | `"anonymous"` | Your e-mail, sent as `mailto:` in User-Agent headers to polite-pool APIs (OpenAlex, Crossref, CORE, arXiv). Improves rate-limit priority on those APIs. |
 | `SEMANTIC_SCHOLAR_API_KEY` | no | — | API key for Semantic Scholar. Without it the adapter runs on the public bucket (~100 req/min); with it limits rise substantially. Register at [semanticscholar.org/product/api](https://www.semanticscholar.org/product/api). |
+| `DAO_PAPER_SEARCH_CACHE_DIR` | no | the platform's cache directory, e.g. `~/Library/Caches/dao-paper-search-mcp` or `~/.cache/dao-paper-search-mcp` | Directory of the local index used by `search_propylaeum`, `search_iaa` and `search_openedition` (about 40 MB). It can be deleted at any time and is then built again. |
 | `DAO_PAPER_SEARCH_RATE_LIMIT_MS` | no | `1000` | Minimum milliseconds between outbound requests (simple rate limiter). |
 
 ## Architecture principles
@@ -160,9 +161,15 @@ The verification suite (`tests/test_verification_suite.py`) contains five **froz
 
 ### `search_iaa` has no full-text search
 
-The IAA backend (BePress/Solr) does not expose a public free-text search API. The v0.5.0 OAI-PMH-backed adapter compensates by AND-matching query tokens against title + description + subject + author fields client-side — broad enough for most archaeology queries, but not as deep as a real Solr `q=` would be. Recommendation: always pass at least a 5-year `year_from`/`year_to` window so the OAI listing stays manageable.
+The IAA backend (BePress/Solr) does not expose a public free-text search API. The adapter compensates by AND-matching query tokens against title + description + subject + author fields in a local index (see below) — broad enough for most archaeology queries, but not as deep as a real Solr `q=` would be.
 
 The reverse-engineered `/do/search/results/json` endpoint pulled from the page's 2019 JS bundle has been retired — BePress migrated the route without updating the bundle. See [`docs/2026-05-15-iaa-solr-probe.md`](docs/2026-05-15-iaa-solr-probe.md) for the full sondierungsbericht.
+
+### `search_propylaeum`, `search_iaa` and `search_openedition` need a local index
+
+These servers offer only OAI-PMH, which can list records but not search them. The first search therefore reads the whole catalogue into a local index: 2 to 3 minutes for PropylaeumDOK, up to 3 minutes for IAA, about 10 seconds for a single OpenEdition journal. Until it is complete, the tools report an error that says when to repeat the search. Later searches take less than a second, except for a daily update of the changes.
+
+OpenEdition as a whole (about 436,000 journal records) is too large for this. Name the journals, e.g. `collection="journals:syria,journals:rhr"`, to search them completely. Without that, `search_openedition` reads only a small part and says so in `verification_note`, or reports an error if nothing matched.
 
 ## Disclaimer
 

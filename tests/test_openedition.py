@@ -15,13 +15,21 @@ from dao_paper_search_mcp.adapters.openedition import (
     _classify_identifiers,
     _extract_texts,
     _extract_year,
-    _parse_page,
     _query_tokens,
     _record_matches,
-    _resolve_set_spec,
+    _record_to_paper,
+    _resolve_set_specs,
     search_openedition_impl,
 )
 from dao_paper_search_mcp.models import DAOPaper
+from dao_paper_search_mcp.utils.oai import is_deleted, read_page
+
+
+def _parse_page(xml: str, tokens: list[str]) -> tuple[list[DAOPaper], str | None]:
+    page = read_page(xml, "test")
+    papers = [_record_to_paper(record, tokens) for record in page.records if not is_deleted(record)]
+    return [p for p in papers if p is not None], page.token
+
 
 # ---------------------------------------------------------------------------
 # Fixtures — shape-faithful OpenEdition oai_dc records (probed 2026-05-18)
@@ -157,22 +165,22 @@ PAGE_TWO = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 def test_resolve_set_spec_defaults_to_journals() -> None:
-    assert _resolve_set_spec(None) == "journals"
-    assert _resolve_set_spec("") == "journals"
-    assert _resolve_set_spec("journals") == "journals"
+    assert _resolve_set_specs(None) == ["journals"]
+    assert _resolve_set_specs("") == ["journals"]
+    assert _resolve_set_specs("journals") == ["journals"]
 
 
 def test_resolve_set_spec_all_means_no_filter() -> None:
-    assert _resolve_set_spec("all") is None
+    assert _resolve_set_specs("all") == [None]
 
 
 def test_resolve_set_spec_books_and_blogs() -> None:
-    assert _resolve_set_spec("books") == "books"
-    assert _resolve_set_spec("blogs") == "blogs"
+    assert _resolve_set_specs("books") == ["books"]
+    assert _resolve_set_specs("blogs") == ["blogs"]
 
 
 def test_resolve_set_spec_passthrough_for_unknown() -> None:
-    assert _resolve_set_spec("journals:syria") == "journals:syria"
+    assert _resolve_set_specs("journals:syria") == ["journals:syria"]
 
 
 def test_classify_identifiers_doi_url_form() -> None:

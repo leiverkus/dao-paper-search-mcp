@@ -1,4 +1,4 @@
-"""Shared OAI-PMH harvesting (IAA, PropylaeumDOK, OpenEdition).
+"""Reading OAI-PMH lists (IAA, PropylaeumDOK, OpenEdition).
 
 OAI-PMH has no search and no filter for the publication year. Its
 ``from``/``until`` compare the record's *datestamp*, the day the record last
@@ -6,15 +6,18 @@ changed. A work is not catalogued before the year it appears in, so ``from`` is
 a safe way to skip older records. ``until`` is not: a paper from 2010 whose
 record was edited in 2023 carries a 2023 datestamp. The publication year itself
 is therefore checked here, on the parsed records.
+
+``harvest`` reads part of a list and is for lists too long to read completely.
+``utils/oai_index.py`` keeps complete lists on disk.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import httpx
 
@@ -25,11 +28,17 @@ from . import HttpxParams
 log = logging.getLogger(__name__)
 
 _NS = {"oai": "http://www.openarchives.org/OAI/2.0/"}
-_LIST_SIZE_RE = re.compile(r'completeListSize="(\d+)"')
+
+
+SEE_THE_REST = "Raise max_results or narrow the years to see them."
 
 
 class IncompleteSearchError(PaperSearchError):
-    """Nothing matched, but only part of the catalogue could be read."""
+    """No answer can be given, because part of the catalogue was not searched."""
+
+
+class ResumptionTokenError(UpstreamError):
+    """The server no longer accepts the token for the next page."""
 
 
 def raise_for_oai_error(root: ET.Element, service: str) -> None:
@@ -42,20 +51,58 @@ def raise_for_oai_error(root: ET.Element, service: str) -> None:
         code = error.get("code", "(no code)")
         if code != "noRecordsMatch":
             text = (error.text or "").strip()
-            raise UpstreamError(f"{service} refused the request: {code}: {text}".rstrip(": ") + ".")
+            kind = ResumptionTokenError if code == "badResumptionToken" else UpstreamError
+            raise kind(f"{service} refused the request: {code}: {text}".rstrip(": ") + ".")
 
 
-def list_records_params(set_spec: str | None, year_from: int | None) -> HttpxParams:
-    """First-page ``ListRecords`` parameters; see the module docstring for ``from``."""
+@dataclass(frozen=True)
+class Page:
+    """One ``ListRecords`` response."""
+
+    records: list[ET.Element]
+    token: str | None  # for the next page; None on the last one
+    total: int | None  # length of the whole list, if the server says so
+    response_date: str | None
+
+
+def is_deleted(record: ET.Element) -> bool:
+    header = record.find("oai:header", _NS)
+    return header is not None and header.get("status") == "deleted"
+
+
+def record_id(record: ET.Element) -> str:
+    return (record.findtext("oai:header/oai:identifier", "", _NS) or "").strip()
+
+
+def read_page(xml_text: str, service: str) -> Page:
+    """Split a ``ListRecords`` response into its records, deleted ones included."""
+    root = ET.fromstring(xml_text)
+    raise_for_oai_error(root, service)
+    token_el = root.find("oai:ListRecords/oai:resumptionToken", _NS)
+    size = token_el.get("completeListSize", "") if token_el is not None else ""
+    return Page(
+        records=root.findall("oai:ListRecords/oai:record", _NS),
+        token=((token_el.text or "").strip() or None) if token_el is not None else None,
+        total=int(size) if size.isdigit() else None,
+        response_date=root.findtext("oai:responseDate", None, _NS),
+    )
+
+
+def list_records_params(set_spec: str | None, changed_since: str | None = None) -> HttpxParams:
+    """First-page ``ListRecords`` parameters; ``changed_since`` is a ``YYYY-MM-DD`` day."""
     params: HttpxParams = [("verb", "ListRecords"), ("metadataPrefix", "oai_dc")]
     if set_spec:
         params.append(("set", set_spec))
-    if year_from is not None:
-        params.append(("from", f"{year_from:04d}-01-01"))
+    if changed_since is not None:
+        params.append(("from", changed_since))
     return params
 
 
-def _in_years(year: int | None, year_from: int | None, year_to: int | None) -> bool:
+def next_page_params(token: str) -> HttpxParams:
+    return [("verb", "ListRecords"), ("resumptionToken", token)]
+
+
+def in_years(year: int | None, year_from: int | None, year_to: int | None) -> bool:
     if year_from is None and year_to is None:
         return True
     if year is None:
@@ -66,7 +113,7 @@ def _in_years(year: int | None, year_from: int | None, year_to: int | None) -> b
 async def harvest(
     client: httpx.AsyncClient,
     url: str,
-    parse_page: Callable[[str], tuple[list[DAOPaper], str | None]],
+    to_paper: Callable[[ET.Element], DAOPaper | None],
     *,
     service: str,
     headers: dict[str, str],
@@ -82,35 +129,45 @@ async def harvest(
 
     Without a year filter at most ``max_pages`` pages are read. With one, most
     records on a page are discarded, so only the time budget limits the search.
-    If that runs out before a single paper matched, ``IncompleteSearchError`` is
-    raised: an empty list would claim that nothing was published in those years.
+
+    An empty list is returned only if the whole list was read. Otherwise
+    ``IncompleteSearchError`` is raised, and papers found in part of a list say
+    so in their ``verification_note``, as do papers in a list cut at ``max_results``.
     """
     by_year = year_from is not None or year_to is not None
-    params = list_records_params(set_spec, year_from)
+    params = list_records_params(set_spec, None if year_from is None else f"{year_from:04d}-01-01")
     deadline = time.monotonic() + budget_seconds
     matches: list[DAOPaper] = []
-    total = "an unknown number of"
-    page = 0
+    total: int | None = None
+    pages = read = 0
     while True:
         r = await client.get(url, params=params, headers=headers, timeout=timeout)
         r.raise_for_status()
-        papers, token = parse_page(r.text)
-        page += 1
-        matches.extend(p for p in papers if _in_years(p.year, year_from, year_to))
-        if page == 1 and (size := _LIST_SIZE_RE.search(r.text)):
-            total = size.group(1)
-        log.info("%s page=%d total=%d token=%s", service, page, len(matches), bool(token))
-        if len(matches) >= max_results or not token:
-            return matches[:max_results]
-        if time.monotonic() > deadline or (not by_year and page >= max_pages):
+        page = read_page(r.text, service)
+        pages += 1
+        read += len(page.records)
+        total = total or page.total
+        for record in page.records:
+            paper = None if is_deleted(record) else to_paper(record)
+            if paper is not None and in_years(paper.year, year_from, year_to):
+                matches.append(paper)
+        log.info("%s page=%d matches=%d token=%s", service, pages, len(matches), bool(page.token))
+        if not page.token:
+            found = matches[:max_results]
+            if len(found) < len(matches):
+                for paper in found:
+                    paper.verification_note = (
+                        f"{len(found)} of {len(matches)} matches, in no particular order; the others are missing here. "
+                        f"{SEE_THE_REST}"
+                    )
+            return found
+        if len(matches) >= max_results or time.monotonic() > deadline or (not by_year and pages >= max_pages):
             break
-        params = [("verb", "ListRecords"), ("resumptionToken", token)]
+        params = next_page_params(page.token)
 
-    log.warning("%s stopped after %d pages of %s records; %d matches", service, page, total, len(matches))
-    if by_year and not matches:
-        raise IncompleteSearchError(
-            f"{service} cannot search by publication year. The time limit was reached after {page} pages of a "
-            f"list of {total} records, without a match in the requested years. The rest was not searched; "
-            "this is not an empty result."
-        )
-    return matches
+    extent = f"{service}: only {read} of {total or 'an unknown number of'} records were searched"
+    if not matches:
+        raise IncompleteSearchError(f"{extent}, without a match. The rest was not read; this is not an empty result.")
+    for paper in matches:
+        paper.verification_note = f"{extent}; there may be more matches."
+    return matches[:max_results]

@@ -6,7 +6,7 @@ OpenEdition is France's main SSH (social sciences and humanities) publishing
 platform. It aggregates:
 - **OpenEdition Journals** — ~600 peer-reviewed journals in humanities, social
   sciences, theology, Orientalism, archaeology, ancient history (incl.
-  Revue des études anciennes, Syria, Semitica, Yod, …).
+  Revue des études anciennes, Syria, Yod, …).
 - **OpenEdition Books** — monographs from French university presses.
 - **Hypotheses** — research blogs (``blogs`` set).
 - **Calenda** — events calendar (``events`` set — not useful for literature
@@ -41,15 +41,17 @@ Sets
 - ``books``               — book chapters and monographs.
 - ``all``                 — both journals and books (no set filter).
 - ``blogs``               — Hypotheses blog posts (avoid for literature search).
+- ``journals:<name>``     — a single journal.
 
-Pagination uses OAI resumption tokens (100 records/page, about 1 s each).
-Searches stop after three pages, or after 40 seconds when a year is given.
+OAI-PMH cannot search. Single journals (about 1000 records, 10 s to read) are
+kept in a local index, see ``utils/oai_index.py``, and searched completely. The
+``journals`` set has about 436,000 records in no useful order (December 2026);
+reading them would take over an hour, so searches in it see only a small part:
+three pages of 100, or what fits into 40 seconds when a year is given. Crossref
+(prefix 10.4000) has the same articles and a keyword search, but no substitute:
+it found 16 of the 41 *Syria* articles matching "palmyre".
 
-Client-side AND-of-tokens keyword filtering across title + abstract +
-subjects + authors. The OAI-PMH protocol offers no server-side keyword search
-and no publication-year filter; ``utils/oai.py`` explains how years are
-handled. The ``journals`` set has about 436,000 records in no useful order
-(December 2026), so searches in it only ever see a small part.
+Every word of the query must occur in title, abstract, subjects or authors.
 """
 
 from __future__ import annotations
@@ -61,21 +63,28 @@ import xml.etree.ElementTree as ET
 import httpx
 from mcp.server.mcpserver import MCPServer
 
+from ..errors import PaperSearchError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
-from ..utils.oai import harvest, raise_for_oai_error
+from ..utils.oai import harvest
+from ..utils.oai_index import ListTooLongError, OaiList, search_index
 
 log = logging.getLogger(__name__)
 
 OPENEDITION_OAI = "https://metadata.openedition.org/oai"
+_SERVICE = "OpenEdition OAI-PMH"
 HTTP_TIMEOUT = 30.0
 
 _USER_AGENT = f"dao-paper-search-mcp/0.1 (+https://github.com/leiverkus/dao-paper-search-mcp; mailto:{CONTACT_EMAIL})"
+_HEADERS = {"User-Agent": _USER_AGENT, "Accept": "application/xml"}
 
 _MAX_PAGES = 3
 _BUDGET_SECONDS = 40.0
+
+# Larger sets (some publishers' books) are read in part, like ``journals``.
+_MAX_INDEXED = 20_000
 
 _NS = {
     "oai": "http://www.openarchives.org/OAI/2.0/",
@@ -106,18 +115,14 @@ _OPENEDITION_DOMAINS = (
 )
 
 
-def _resolve_set_spec(collection: str | None) -> str | None:
-    """Map user-facing collection name to OAI setSpec.
+def _resolve_set_specs(collection: str | None) -> list[str | None]:
+    """Map a user-facing collection name, or several with commas, to OAI setSpecs.
 
     ``None`` or empty → default (journals). ``"all"`` → no set filter.
     Unknown names are passed through unchanged.
     """
-    if not collection or not collection.strip():
-        return _SETS[_DEFAULT_SET]
-    s = collection.strip().lower()
-    if s in _SETS:
-        return _SETS[s]
-    return s  # pass-through for direct setSpec values
+    names = [name.strip().lower() for name in (collection or "").split(",") if name.strip()]
+    return [_SETS.get(name, name) for name in names or [_DEFAULT_SET]]
 
 
 def _classify_identifiers(
@@ -303,74 +308,52 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     )
 
 
-def _parse_page(
-    xml_text: str,
-    tokens: list[str],
-) -> tuple[list[DAOPaper], str | None]:
-    """Parse one OAI-PMH response page; return (matches, resumption_token)."""
-    root = ET.fromstring(xml_text)
-    raise_for_oai_error(root, "OpenEdition OAI-PMH")
-    matches: list[DAOPaper] = []
-    list_records = root.find("oai:ListRecords", _NS)
-    if list_records is None:
-        return matches, None
-    for record in list_records.findall("oai:record", _NS):
-        header = record.find("oai:header", _NS)
-        if header is not None and header.get("status") == "deleted":
-            continue
-        paper = _record_to_paper(record, tokens)
-        if paper is not None:
-            matches.append(paper)
-    token_el = list_records.find("oai:resumptionToken", _NS)
-    token = None
-    if token_el is not None and token_el.text and token_el.text.strip():
-        token = token_el.text.strip()
-    return matches, token
-
-
 async def search_openedition_impl(
     query: str,
     max_results: int = 10,
     collection: str | None = None,
     year_from: int | None = None,
     year_to: int | None = None,
-    *,
-    client: httpx.AsyncClient | None = None,
 ) -> list[DAOPaper]:
-    """Search OpenEdition via OAI-PMH. Injectable ``client`` for tests."""
-    set_spec = _resolve_set_spec(collection)
+    """Search single journals in the local index, or a part of a larger set."""
+    set_specs = _resolve_set_specs(collection)
     tokens = _query_tokens(query)
-    log.info(
-        "openedition.search query=%r tokens=%s set=%s years=%s-%s",
-        query,
-        tokens,
-        set_spec,
-        year_from,
-        year_to,
-    )
+    log.info("openedition.search query=%r tokens=%s sets=%s years=%s-%s", query, tokens, set_specs, year_from, year_to)
 
-    headers = {"User-Agent": _USER_AGENT, "Accept": "application/xml"}
+    if all(spec and ":" in spec for spec in set_specs):
+        lists = [
+            OaiList(_SERVICE, OPENEDITION_OAI, _HEADERS, spec, HTTP_TIMEOUT, max_records=_MAX_INDEXED)
+            for spec in set_specs
+        ]
+        try:
+            return await search_index(
+                lists,
+                lambda record, _: _record_to_paper(record, tokens),
+                max_results=max_results,
+                year_from=year_from,
+                year_to=year_to,
+            )
+        except ListTooLongError:
+            if len(set_specs) > 1:
+                raise
+    elif len(set_specs) > 1:
+        raise PaperSearchError("Only single journals can be combined, e.g. 'journals:syria,journals:rhr'.")
 
-    async def _run(c: httpx.AsyncClient) -> list[DAOPaper]:
+    async with httpx.AsyncClient() as client:
         return await harvest(
-            c,
+            client,
             OPENEDITION_OAI,
-            lambda xml: _parse_page(xml, tokens),
-            service="OpenEdition OAI-PMH",
-            headers=headers,
+            lambda record: _record_to_paper(record, tokens),
+            service=_SERVICE,
+            headers=_HEADERS,
             timeout=HTTP_TIMEOUT,
-            set_spec=set_spec,
+            set_spec=set_specs[0],
             max_results=max_results,
             year_from=year_from,
             year_to=year_to,
             max_pages=_MAX_PAGES,
             budget_seconds=_BUDGET_SECONDS,
         )
-
-    if client is not None:
-        return await _run(client)
-    async with httpx.AsyncClient() as c:
-        return await _run(c)
 
 
 def register(mcp: MCPServer) -> None:
@@ -388,24 +371,31 @@ def register(mcp: MCPServer) -> None:
         humanities) open-access platform. Covers ~600 peer-reviewed journals
         and thousands of books, including key titles for ancient Near East,
         Levantine archaeology, biblical studies, Egyptology, and classical
-        studies: *Syria*, *Semitica*, *Revue des études anciennes*, *Yod*,
-        *Topoi*, *Revue de l'histoire des religions*, and many more.
+        studies: *Syria*, *Revue des études anciennes*, *Yod*, *Revue de
+        l'histoire des religions*, and many more.
         Primarily French- and English-language content.
 
-        Backend: OAI-PMH 2.0 (``metadata.openedition.org/oai``, CC0 metadata).
-        Server-side filtering by collection; client-side AND-of-tokens keyword
-        matching and year filtering.
+        Searches the metadata (title, abstract, subjects, authors), not the
+        full texts.
 
-        **Results are usually incomplete.** The server offers neither keyword
-        nor year search, so records are read in sequence and filtered here.
-        Without a year 300 records are read, with a year as many as fit into
-        40 seconds (a few thousand), out of about 436,000 in ``"journals"``.
-        If nothing in the requested years matched by then, the tool reports
-        an error instead of an empty list.
+        **Name the journals to search them completely**, e.g.
+        ``collection="journals:syria"`` or, for several,
+        ``"journals:syria,journals:rhr"``. They are searched in a local
+        index, newest publications first; an empty list means that no record
+        matches. If there are more matches than ``max_results``, the older
+        ones are left out, and ``verification_note`` gives the number of all
+        matches. The index of a journal is built with its first search, which
+        usually takes about 10 seconds. If it takes longer, the tool reports
+        an error that says when to repeat the search. The index is updated
+        once a day. If that fails, ``verification_note`` gives its date.
 
-        **To search a journal completely**, pass its set as ``collection``,
-        e.g. ``"journals:syria"``, together with a year range
-        (``year_from=1900`` for all years).
+        **``"journals"``, ``"books"`` and ``"all"`` are searched only in
+        part**, because the server offers neither keyword nor year search:
+        300 records without a year, with a year as many as can be read in 40
+        seconds (a few thousand), out of about 436,000 in ``"journals"``.
+        ``verification_note`` says how many. If nothing matched, the tool
+        reports an error instead of an empty list. ``search_crossref`` can
+        find further articles by their title.
 
         Citation rendering (Schema v2): copy ``inline_citation.markdown``
         verbatim for in-text citations; copy
@@ -416,11 +406,11 @@ def register(mcp: MCPServer) -> None:
             query: free-text keywords, AND-matched against title + abstract +
                 subjects + authors.
             max_results: 1–50.
-            collection: ``"journals"`` (default) | ``"books"`` | ``"all"``
-                (journals + books, no set filter). ``"blogs"``/``"events"``
-                also accepted but rarely useful for academic literature.
-                Single journals: ``"journals:<name>"``, with the name from
-                the journal's URL (``journals.openedition.org/<name>``).
+            collection: ``"journals:<name>"``, with the name from the
+                journal's URL (``journals.openedition.org/<name>``); several
+                with commas. Or ``"journals"`` (default) | ``"books"`` |
+                ``"all"`` (no set filter). ``"blogs"``/``"events"`` are also
+                accepted but rarely useful for academic literature.
             year_from: lower bound publication year, inclusive. Records
                 without a year are left out when a year is given.
             year_to: upper bound publication year, inclusive.

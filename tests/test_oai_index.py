@@ -1,0 +1,430 @@
+"""Tests for the local index of complete OAI-PMH lists, against a small fake server."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+
+from dao_paper_search_mcp.adapters.iaa import IAA_OAI, IAA_VOLUMES, search_iaa_impl
+from dao_paper_search_mcp.adapters.openedition import OPENEDITION_OAI, search_openedition_impl
+from dao_paper_search_mcp.adapters.propylaeum import PROPYLAEUM_OAI, search_propylaeum_impl
+from dao_paper_search_mcp.errors import PaperSearchError, UpstreamError
+from dao_paper_search_mcp.utils import oai_index
+from dao_paper_search_mcp.utils.oai import IncompleteSearchError
+
+_DC = 'xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/"'
+_DAY = 24 * 3600.0
+
+
+class FakeServer:
+    """An OAI-PMH server with two records per page and tokens like ``offset=2``."""
+
+    def __init__(self, landing: str = "https://archiv.ub.uni-heidelberg.de/propylaeumdok/{}/") -> None:
+        self.landing = landing
+        self.records: dict[int, tuple[str, int, str]] = {}  # id: (title, year, day of last change)
+        self.deleted: dict[int, str] = {}  # id: day of deletion
+        self.requests: list[dict[str, str]] = []
+        self.fail_after: int | None = None  # requests to answer before failing
+        self.expired_tokens = False
+        self.announce = 0  # records announced in excess of those delivered
+        self.hold_after: int | None = None  # requests to answer before holding back the others
+        self.released = asyncio.Event()
+
+    def put(self, number: int, year: int, day: str = "2026-01-01", title: str = "Rom") -> None:
+        self.records[number] = (title, year, day)
+
+    def _record(self, number: int) -> str:
+        if number in self.deleted:
+            return f'<record><header status="deleted"><identifier>oai:{number}</identifier></header></record>'
+        title, year, _ = self.records[number]
+        return (
+            f"<record><header><identifier>oai:{number}</identifier></header><metadata><oai_dc:dc {_DC}>"
+            f"<dc:title>{title} {number}</dc:title><dc:date>{year}</dc:date>"
+            f"<dc:identifier>{self.landing.format(number)}</dc:identifier></oai_dc:dc></metadata></record>"
+        )
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        self.requests.append(params)
+        if self.fail_after is not None and len(self.requests) > self.fail_after:
+            return httpx.Response(503)
+        if self.hold_after is not None and len(self.requests) > self.hold_after:
+            await self.released.wait()
+        token = params.get("resumptionToken")
+        if token and self.expired_tokens:
+            self.expired_tokens = False
+            return self._answer('<error code="badResumptionToken">expired</error>')
+        offset, since = 0, params.get("from", "")
+        if token:
+            position, _, since = token.partition(",from=")
+            offset = int(position.removeprefix("offset="))
+        changed = {n: day for n, (_, _, day) in self.records.items()} | self.deleted
+        numbers = sorted(n for n, day in changed.items() if day >= since)
+        if not numbers:
+            return self._answer('<error code="noRecordsMatch"/>')
+        following = f"offset={offset + 2}" if offset + 2 < len(numbers) else ""
+        if following and since:
+            following += f",from={since}"
+        body = "".join(self._record(n) for n in numbers[offset : offset + 2])
+        size = len(numbers) + self.announce
+        return self._answer(
+            f'<ListRecords>{body}<resumptionToken completeListSize="{size}">{following}</resumptionToken></ListRecords>'
+        )
+
+    def _answer(self, body: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text='<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">'
+            f"<responseDate>2026-06-10T08:00:00Z</responseDate>{body}</OAI-PMH>",
+        )
+
+
+@pytest.fixture
+def server() -> Iterator[FakeServer]:
+    """PropylaeumDOK with five records, published 2011 to 2015."""
+    fake = FakeServer()
+    for number in range(1, 6):
+        fake.put(number, 2010 + number)
+    with respx.mock:
+        respx.get(PROPYLAEUM_OAI).mock(side_effect=fake)
+        yield fake
+
+
+def _age(cache: Path, seconds: float) -> None:
+    """Make the index look as if everything in it had happened earlier."""
+    with closing(sqlite3.connect(cache / "oai-index.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE lists SET harvested_at = harvested_at - ?, refreshed_at = refreshed_at - ?, "
+            "failed_at = failed_at - ?",
+            (seconds, seconds, seconds),
+        )
+
+
+async def _settle() -> None:
+    """Let the harvests of this process finish."""
+    await asyncio.gather(*oai_index._jobs().tasks.values(), return_exceptions=True)
+
+
+# --- First harvest ---------------------------------------------------------
+
+
+async def test_the_whole_list_is_searched_newest_first(server) -> None:
+    papers = await search_propylaeum_impl("rom")
+    assert [p.year for p in papers] == [2015, 2014, 2013, 2012, 2011]
+    assert all(p.verification_note is None for p in papers)
+    assert len(server.requests) == 3
+    assert "from" not in server.requests[0]
+
+
+async def test_later_searches_use_the_index(server) -> None:
+    await search_propylaeum_impl("rom")
+    server.fail_after = 0
+    assert [p.year for p in await search_propylaeum_impl("rom", year_from=2012, year_to=2013)] == [2013, 2012]
+    assert [p.year for p in await search_propylaeum_impl("rom", max_results=1)] == [2015]
+    assert await search_propylaeum_impl("xyzzy") == []
+    assert len(server.requests) == 3
+
+
+@pytest.mark.parametrize("max_results", [5, 6])
+async def test_complete_result_has_no_note(server, max_results) -> None:
+    papers = await search_propylaeum_impl("rom", max_results=max_results)
+    assert [p.verification_note for p in papers] == [None] * 5
+
+
+async def test_list_cut_at_max_results_says_so(server) -> None:
+    papers = await search_propylaeum_impl("rom", max_results=4)
+    assert [p.year for p in papers] == [2015, 2014, 2013, 2012]
+    for paper in papers:
+        assert (paper.verification_note or "").startswith("4 of 5 matches, newest first; older ones")
+    # Counted are the matches in the requested years, not the records.
+    papers = await search_propylaeum_impl("rom", max_results=1, year_from=2012, year_to=2013)
+    assert (papers[0].verification_note or "").startswith("1 of 2 matches")
+
+
+async def test_unfinished_harvest_is_an_error_and_goes_on(server, monkeypatch) -> None:
+    monkeypatch.setattr(oai_index, "WAIT_SECONDS", 0.5)
+    server.hold_after = 1
+    with pytest.raises(IncompleteSearchError) as info:
+        await search_propylaeum_impl("rom")
+    assert "2 of 5 records have been read" in str(info.value)
+    assert "Repeat the search in about" in str(info.value)
+    assert "not an empty result" in str(info.value)
+    server.released.set()
+    await _settle()
+    assert len(await search_propylaeum_impl("rom")) == 5
+    assert len(server.requests) == 3
+
+
+async def test_interrupted_harvest_is_resumed(server) -> None:
+    server.fail_after = 2
+    with pytest.raises(httpx.HTTPStatusError):
+        await search_propylaeum_impl("rom")
+    server.fail_after = None
+    assert len(await search_propylaeum_impl("rom")) == 5
+    assert [r.get("resumptionToken") for r in server.requests] == [None, "offset=2", "offset=4", "offset=4"]
+
+
+async def test_expired_token_starts_the_harvest_again(server) -> None:
+    server.fail_after = 1
+    with pytest.raises(httpx.HTTPStatusError):
+        await search_propylaeum_impl("rom")
+    server.fail_after, server.expired_tokens = None, True
+    del server.records[1]  # must not survive from the first attempt
+    assert [p.year for p in await search_propylaeum_impl("rom")] == [2015, 2014, 2013, 2012]
+
+
+async def test_list_that_ends_early_is_an_error(server) -> None:
+    server.announce = 5
+    with pytest.raises(UpstreamError, match="ended the list after 5 of 10 records"):
+        await search_propylaeum_impl("rom")
+    server.announce = 0
+    assert len(await search_propylaeum_impl("rom")) == 5
+
+
+async def test_list_without_records_is_an_error(server) -> None:
+    """A mistyped collection must not look like a search without hits."""
+    server.records.clear()
+    with pytest.raises(UpstreamError, match="has no records"):
+        await search_propylaeum_impl("rom")
+
+
+async def test_simultaneous_searches_share_one_harvest(server) -> None:
+    results = await asyncio.gather(*(search_propylaeum_impl("rom") for _ in range(3)))
+    assert [len(r) for r in results] == [5, 5, 5]
+    assert len(server.requests) == 3
+
+
+async def test_another_process_is_not_disturbed(server, monkeypatch, oai_cache_dir) -> None:
+    """Its lease is respected until it expires."""
+    monkeypatch.setattr(oai_index, "WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(oai_index, "_LEASE_POLL_SECONDS", 0.02)
+    with oai_index._transaction() as db:
+        db.execute("INSERT INTO leases VALUES (?, 'other', ?)", (PROPYLAEUM_OAI, time.time()))
+    with pytest.raises(IncompleteSearchError):
+        await search_propylaeum_impl("rom")
+    assert server.requests == []
+    with oai_index._transaction() as db:
+        db.execute("UPDATE leases SET renewed_at = 0")
+    await _settle()
+    assert len(await search_propylaeum_impl("rom")) == 5
+
+
+async def test_harvest_that_lost_its_lease_writes_nothing_more(server, monkeypatch) -> None:
+    monkeypatch.setattr(oai_index, "_LEASE_POLL_SECONDS", 0.01)
+    server.hold_after = 1
+    search = asyncio.create_task(search_propylaeum_impl("rom"))
+    while len(server.requests) < 2:
+        await asyncio.sleep(0.01)
+    with oai_index._transaction() as db:
+        db.execute("UPDATE leases SET owner = 'other'")
+    server.released.set()
+    await asyncio.sleep(0.1)
+    with oai_index._transaction() as db:
+        assert db.execute("SELECT read FROM lists").fetchone()[0] == 2
+        db.execute("DELETE FROM leases")
+    assert len(await search) == 5
+
+
+async def test_unusable_index_file_is_explained(server, oai_cache_dir) -> None:
+    oai_cache_dir.mkdir(parents=True)
+    (oai_cache_dir / "oai-index.sqlite3").write_text("not a database " * 100)
+    with pytest.raises(PaperSearchError, match="DAO_PAPER_SEARCH_CACHE_DIR"):
+        await search_propylaeum_impl("rom")
+
+
+# --- Updates ---------------------------------------------------------------
+
+
+async def test_changes_are_fetched_after_a_day(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    server.put(6, 2026, day="2026-06-09")
+    server.put(2, 2000, day="2026-06-09")
+    server.deleted[1] = "2026-06-09"
+    del server.records[1]
+    server.requests.clear()
+    assert len(await search_propylaeum_impl("rom")) == 5
+    assert server.requests == []
+
+    _age(oai_cache_dir, _DAY + 60)
+    papers = await search_propylaeum_impl("rom")
+    assert [p.year for p in papers] == [2026, 2015, 2014, 2013, 2000]
+    assert all(p.verification_note is None for p in papers)
+    # The day before the server's date at the start of the harvest.
+    assert [r.get("from") for r in server.requests] == ["2026-06-09", None]
+
+
+async def test_nothing_changed(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    _age(oai_cache_dir, _DAY + 60)
+    assert await search_propylaeum_impl("xyzzy") == []
+
+
+async def test_failed_update_is_visible_in_the_result(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    server.requests.clear()
+    server.fail_after = 0
+    _age(oai_cache_dir, 3 * _DAY)
+    day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 3 * _DAY))
+    for _ in range(2):  # the second search does not try again so soon
+        papers = await search_propylaeum_impl("rom")
+        assert len(papers) == 5
+        for paper in papers:
+            assert f"local index of {day}" in (paper.verification_note or "")
+            assert "HTTP 503" in (paper.verification_note or "")
+    with pytest.raises(IncompleteSearchError, match=f"local index of {day}.*not an empty result"):
+        await search_propylaeum_impl("xyzzy")
+    assert len(server.requests) == 1
+
+    server.fail_after = None
+    _age(oai_cache_dir, 660)
+    assert [p.verification_note for p in await search_propylaeum_impl("rom")] == [None] * 5
+
+
+async def test_cut_and_outdated_list_says_both(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    server.fail_after = 0
+    _age(oai_cache_dir, 3 * _DAY)
+    for paper in await search_propylaeum_impl("rom", max_results=2):
+        assert "could not be updated" in (paper.verification_note or "")
+        assert "2 of 5 matches, newest first" in (paper.verification_note or "")
+
+
+async def test_slow_update_is_visible_in_the_result(server, oai_cache_dir, monkeypatch) -> None:
+    await search_propylaeum_impl("rom")
+    _age(oai_cache_dir, _DAY + 60)
+    monkeypatch.setattr(oai_index, "WAIT_SECONDS", 0.1)
+    server.hold_after = 0
+    papers = await search_propylaeum_impl("rom")
+    assert "is still being updated" in (papers[0].verification_note or "")
+    server.released.set()
+    await _settle()
+    assert (await search_propylaeum_impl("rom"))[0].verification_note is None
+
+
+# --- IAA: several series, no reported deletions ----------------------------
+
+
+@pytest.fixture
+def iaa() -> Iterator[FakeServer]:
+    fake = FakeServer("https://publications.iaa.org.il/atiqot/vol45/iss1/{}")
+    for number in range(1, 4):
+        fake.put(number, 2025)  # the day of upload
+    with respx.mock:
+        for series in ("atiqot", "cornerstone", "qadum"):
+            link = f'<a href="https://publications.iaa.org.il/{series}/vol45/iss1/">Volume 45 (2004)</a>'
+            respx.get(IAA_VOLUMES.format(series=series)).respond(200, text=link)
+        respx.get(IAA_OAI).mock(side_effect=fake)
+        yield fake
+
+
+async def test_iaa_searches_all_series_by_default(iaa) -> None:
+    papers = await search_iaa_impl("rom", year_from=2004, year_to=2004)
+    assert len(papers) == 3  # each record once, although the fake server has it in every set
+    assert {r["set"].removeprefix("publication:") for r in iaa.requests if "set" in r} == {
+        "atiqot",
+        "ha-esi",
+        "ha_esi_bilingual_series",
+        "ha_hebrew_series",
+        "esi_english_series",
+        "iaabookseries",
+        "iaareports",
+        "favissa",
+        "cornerstone",
+        "qadum",
+    }
+
+
+async def test_iaa_progress_counts_series(iaa, monkeypatch) -> None:
+    monkeypatch.setattr(oai_index, "WAIT_SECONDS", 0.1)
+    iaa.hold_after = 0
+    with pytest.raises(IncompleteSearchError, match="0 of 10 lists are complete"):
+        await search_iaa_impl("rom")
+
+
+async def test_iaa_is_harvested_again_after_a_month(iaa, oai_cache_dir) -> None:
+    await search_iaa_impl("rom", collection="atiqot")
+    del iaa.records[1]  # the server does not report this
+    _age(oai_cache_dir, 2 * _DAY)
+    assert len(await search_iaa_impl("rom", collection="atiqot")) == 3
+
+    _age(oai_cache_dir, 30 * _DAY)
+    iaa.requests.clear()
+    # The old records stay in use while the new ones are being read.
+    assert len(await search_iaa_impl("rom", collection="atiqot")) == 3
+    await _settle()
+    assert [("from" in r) for r in iaa.requests] == [True, False]
+    assert len(await search_iaa_impl("rom", collection="atiqot")) == 2
+
+
+async def test_iaa_is_not_harvested_again_when_the_update_failed(iaa, oai_cache_dir) -> None:
+    await search_iaa_impl("rom", collection="atiqot")
+    iaa.requests.clear()
+    iaa.fail_after = 0
+    _age(oai_cache_dir, 40 * _DAY)
+    papers = await search_iaa_impl("rom", collection="atiqot")
+    assert "could not be updated" in (papers[0].verification_note or "")
+    await _settle()
+    assert len(iaa.requests) == 1
+
+
+# --- OpenEdition: single journals ------------------------------------------
+
+
+@pytest.fixture
+def openedition() -> Iterator[FakeServer]:
+    fake = FakeServer("https://journals.openedition.org/syria/{}")
+    for number in range(1, 6):
+        fake.put(number, 2010 + number)
+    with respx.mock:
+        respx.get(OPENEDITION_OAI).mock(side_effect=fake)
+        yield fake
+
+
+async def test_openedition_journals_are_searched_completely(openedition) -> None:
+    papers = await search_openedition_impl("rom", collection="journals:syria, journals:rhr")
+    assert len(papers) == 5
+    assert papers[0].verification_note is None
+    assert [r["set"] for r in openedition.requests if "set" in r] == ["journals:syria", "journals:rhr"]
+
+
+async def test_openedition_set_too_long_for_the_index_is_read_in_part(openedition, monkeypatch) -> None:
+    monkeypatch.setattr("dao_paper_search_mcp.adapters.openedition._MAX_INDEXED", 4)
+    papers = await search_openedition_impl("rom", max_results=2, collection="books:pur")
+    assert len(papers) == 2
+    assert "only 2 of 5 records" in (papers[0].verification_note or "")
+
+
+async def test_openedition_combines_only_journals(openedition) -> None:
+    with pytest.raises(PaperSearchError, match="Only single journals"):
+        await search_openedition_impl("rom", collection="books,journals:syria")
+    assert openedition.requests == []
+
+
+# --- Cache directory -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("platform", "variable", "expected"),
+    [
+        ("darwin", None, "Library/Caches/dao-paper-search-mcp"),
+        ("linux", None, ".cache/dao-paper-search-mcp"),
+        ("linux", "XDG_CACHE_HOME", "xdg/dao-paper-search-mcp"),
+        ("win32", "LOCALAPPDATA", "xdg/dao-paper-search-mcp"),
+    ],
+)
+def test_cache_dir_follows_the_platform(platform, variable, expected, monkeypatch, tmp_path) -> None:
+    for name in ("DAO_PAPER_SEARCH_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.platform", platform)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if variable:
+        monkeypatch.setenv(variable, str(tmp_path / "xdg"))
+    assert oai_index.cache_dir() == tmp_path / expected
