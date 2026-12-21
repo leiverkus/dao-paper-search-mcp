@@ -35,6 +35,8 @@ class FakeServer:
         self.fail_after: int | None = None  # requests to answer before failing
         self.maintenance_after: int | None = None  # requests to answer before sending a web page
         self.expired_tokens = False
+        self.sets = ["publication:atiqot", "journals:syria"]  # sent on two pages by ListSets
+        self.announce_from = 0  # offset of the first page that says how long the list is
         self.announce = 0  # records announced in excess of those delivered
         self.hold_after: int | None = None  # requests to answer before holding back the others
         self.released = asyncio.Event()
@@ -62,6 +64,11 @@ class FakeServer:
         if self.hold_after is not None and len(self.requests) > self.hold_after:
             await self.released.wait()
         token = params.get("resumptionToken")
+        if params["verb"] == "ListSets":
+            name, following = (self.sets[1], "") if token else (self.sets[0], "sets=1")
+            return self._answer(
+                f"<ListSets><set><setSpec>{name}</setSpec></set><resumptionToken>{following}</resumptionToken></ListSets>"
+            )
         if token and self.expired_tokens:
             self.expired_tokens = False
             return self._answer('<error code="badResumptionToken">expired</error>')
@@ -78,8 +85,9 @@ class FakeServer:
             following += f",from={since}"
         body = "".join(self._record(n) for n in numbers[offset : offset + 2])
         size = len(numbers) + self.announce
+        announced = f' completeListSize="{size}"' if offset >= self.announce_from else ""
         return self._answer(
-            f'<ListRecords>{body}<resumptionToken completeListSize="{size}">{following}</resumptionToken></ListRecords>'
+            f"<ListRecords>{body}<resumptionToken{announced}>{following}</resumptionToken></ListRecords>"
         )
 
     def _answer(self, body: str) -> httpx.Response:
@@ -192,8 +200,7 @@ async def test_list_that_ends_early_is_an_error(server) -> None:
     assert len(await search_propylaeum_impl("rom")) == 5
 
 
-async def test_list_without_records_is_an_error(server) -> None:
-    """A mistyped collection must not look like a search without hits."""
+async def test_catalogue_without_records_is_an_error(server) -> None:
     server.records.clear()
     with pytest.raises(UpstreamError, match="has no records"):
         await search_propylaeum_impl("rom")
@@ -291,6 +298,22 @@ async def test_failed_update_is_visible_in_the_result(server, oai_cache_dir) -> 
     assert [p.verification_note for p in await search_propylaeum_impl("rom")] == [None] * 5
 
 
+async def test_update_that_ends_early_is_not_complete(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    for number in (6, 7, 8):
+        server.put(number, 2020, day="2026-06-10")
+    server.announce = 1  # nine records, of which the last never comes
+    _age(oai_cache_dir, 3 * _DAY)
+    papers = await search_propylaeum_impl("rom")
+    assert "ended the list of changes after 3 of 4 records" in (papers[0].verification_note or "")
+
+    server.put(9, 2021, day="2026-06-10")
+    server.announce = 0
+    _age(oai_cache_dir, 660)
+    papers = await search_propylaeum_impl("rom")
+    assert (papers[0].year, papers[0].verification_note) == (2021, None)
+
+
 async def test_maintenance_page_is_not_an_update_without_changes(server, oai_cache_dir) -> None:
     await search_propylaeum_impl("rom")
     server.requests.clear()
@@ -386,6 +409,15 @@ async def test_iaa_is_harvested_again_after_a_month(iaa, oai_cache_dir) -> None:
     assert len(await search_iaa_impl("rom", collection="atiqot")) == 2
 
 
+async def test_iaa_index_is_not_replaced_by_an_empty_one(iaa, oai_cache_dir) -> None:
+    await search_iaa_impl("rom", collection="atiqot")
+    iaa.records.clear()
+    _age(oai_cache_dir, 40 * _DAY)
+    await search_iaa_impl("rom", collection="atiqot")
+    await _settle()
+    assert len(await search_iaa_impl("rom", collection="atiqot")) == 3
+
+
 async def test_iaa_is_not_harvested_again_when_the_update_failed(iaa, oai_cache_dir) -> None:
     await search_iaa_impl("rom", collection="atiqot")
     iaa.requests.clear()
@@ -422,6 +454,45 @@ async def test_openedition_set_too_long_for_the_index_is_read_in_part(openeditio
     papers = await search_openedition_impl("rom", max_results=2, collection="books:pur")
     assert len(papers) == 2
     assert "only 2 of 5 records" in (papers[0].verification_note or "")
+
+
+@pytest.mark.parametrize("announce_from", [2, 99])  # on the second page, or never
+async def test_openedition_limit_holds_without_an_announced_size(openedition, monkeypatch, announce_from) -> None:
+    monkeypatch.setattr("dao_paper_search_mcp.adapters.openedition._MAX_INDEXED", 4)
+    openedition.announce_from = announce_from
+    papers = await search_openedition_impl("rom", max_results=2, collection="books:pur")
+    assert "records were searched" in (papers[0].verification_note or "")
+    with oai_index._transaction() as db:
+        assert db.execute("SELECT count(*) FROM records").fetchone()[0] == 0
+
+    # The next search knows and does not try to index the set again.
+    openedition.requests.clear()
+    await search_openedition_impl("rom", max_results=2, collection="books:pur")
+    assert len(openedition.requests) == 1
+
+
+async def test_openedition_empty_journal_is_indexed(openedition, oai_cache_dir) -> None:
+    records = dict(openedition.records)
+    openedition.records.clear()
+    assert await search_openedition_impl("rom", collection="journals:syria") == []
+    openedition.requests.clear()
+    assert await search_openedition_impl("rom", collection="journals:syria") == []
+    assert openedition.requests == []
+
+    # Still empty a day later, then filled with records that carry an old date.
+    _age(oai_cache_dir, _DAY + 60)
+    assert await search_openedition_impl("rom", collection="journals:syria") == []
+    openedition.records.update(records)
+    _age(oai_cache_dir, _DAY + 60)
+    assert len(await search_openedition_impl("rom", collection="journals:syria")) == 5
+
+
+async def test_openedition_unknown_journal_is_an_error(openedition) -> None:
+    """The server's answer is the same as for an empty journal."""
+    openedition.records.clear()
+    for _ in range(2):
+        with pytest.raises(UpstreamError, match="has no set journals:siria"):
+            await search_openedition_impl("rom", collection="journals:siria")
 
 
 async def test_openedition_combines_only_journals(openedition) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import respx
 
-from dao_paper_search_mcp.adapters import crossref, openedition, propylaeum, zenon
+from dao_paper_search_mcp.adapters import crossref, openalex, openedition, propylaeum, zenon
 from dao_paper_search_mcp.inline_citation import build_inline_citation
 from dao_paper_search_mcp.models import Audit, Identifiers
 from dao_paper_search_mcp.utils.doi import doi_url, normalize_doi
@@ -37,6 +37,14 @@ from dao_paper_search_mcp.utils.doi import doi_url, normalize_doi
         ("info:doi/10.1000/ab%23c", "10.1000/ab#c"),
         ("10.1000/ab%23c", "10.1000/ab%23c"),
         ("doi:10.1000/ab%23c", "10.1000/ab%23c"),
+        # query and fragment of a resolver URL are not part of the DOI
+        ("https://doi.org/10.1000/abc?utm_source=example#section", "10.1000/abc"),
+        ("https://doi.org/10.1000/abc#section", "10.1000/abc"),
+        ("https://doi.org/10.1000/ab%23c%3Fd?utm_source=example#section", "10.1000/ab#c?d"),
+        # but a final "#" is: the check character of Wiley's SICI DOIs, often not encoded
+        ("https://doi.org/10.1002/(sici)1521-3773(19990903)3.0.co;2-#", "10.1002/(sici)1521-3773(19990903)3.0.co;2-#"),
+        ("https://doi.org/10.1002/(sici)3.0.co;2-#?utm_source=example", "10.1002/(sici)3.0.co;2-#"),
+        ("10.1000/ab#c?d", "10.1000/ab#c?d"),
         # scheme-less doi.org/
         ("doi.org/10.1000/abc", "10.1000/abc"),
     ],
@@ -105,6 +113,14 @@ def test_adapters_decode_doi_urls(url: str) -> None:
     assert propylaeum._classify_identifiers([url])[0] == "10.1000/ab#c"
     assert zenon._extract_doi({"DOI": url}) == "10.1000/ab#c"
     assert zenon._extract_doi({"urls": [{"url": url}]}) == "10.1000/ab#c"
+
+
+def test_openalex_dois_are_taken_literally() -> None:
+    """OpenAlex does not encode the DOI in its ``https://doi.org/…`` values."""
+    paper = openalex._work_to_paper({"doi": "https://doi.org/10.1000/ab#c%d", "display_name": "x"})
+    assert paper is not None
+    assert paper.identifiers.doi == "10.1000/ab#c%d"
+    assert str(paper.inline_citation.url) == "https://doi.org/10.1000/ab%23c%25d"
 
 
 @pytest.mark.parametrize("query", ["10.1000/ab#c", "https://doi.org/10.1000/ab%23c"])

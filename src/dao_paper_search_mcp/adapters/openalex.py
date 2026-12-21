@@ -169,7 +169,8 @@ def _open_access_url(work: Mapping[str, Any]) -> str | None:
 
 
 def _work_to_paper(work: Mapping[str, Any]) -> DAOPaper | None:
-    doi = normalize_doi(work.get("doi"))
+    # OpenAlex puts the DOI behind the resolver's address without encoding it.
+    doi = normalize_doi((work.get("doi") or "").removeprefix("https://doi.org/"))
     openalex_id = _strip_openalex_id_prefix(work.get("id"))
     if not doi and not openalex_id:
         # Neither identifier present — drop. We need at least one

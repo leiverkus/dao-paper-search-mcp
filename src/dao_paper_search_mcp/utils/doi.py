@@ -16,6 +16,7 @@ Any input that does not resolve to that form is treated as missing
 
 from __future__ import annotations
 
+import re
 from urllib.parse import quote, unquote
 
 _PREFIXES: tuple[str, ...] = (
@@ -28,6 +29,10 @@ _PREFIXES: tuple[str, ...] = (
     "info:doi/",
     "doi:",
 )
+
+# Query and fragment of a resolver URL. A final "#" is kept: it is the check
+# character of many Wiley DOIs (``…3.0.co;2-#``), which are often not encoded.
+_QUERY_OR_FRAGMENT_RE = re.compile(r"\?.+|#[^?].*")
 
 
 def normalize_doi(value: str | None) -> str | None:
@@ -46,6 +51,8 @@ def normalize_doi(value: str | None) -> str | None:
     for prefix in _PREFIXES:
         if lowered.startswith(prefix):
             s = s[len(prefix) :]
+            if prefix.endswith("doi.org/"):
+                s = _QUERY_OR_FRAGMENT_RE.sub("", s, count=1)
             if prefix != "doi:":  # the others are URIs
                 s = unquote(s)
             lowered = s.lower()

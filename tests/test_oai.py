@@ -20,8 +20,9 @@ from dao_paper_search_mcp.utils.oai import IncompleteSearchError
 _DC = 'xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/"'
 
 
-def _page(*years: int | None, token: str = "") -> str:
+def _page(*years: int | None, token: str = "", total: int | None = None) -> str:
     """One page of records last changed in 2024, published in ``years``."""
+    total = total or (7000 if token else len(years))
     records = "".join(
         f"<record><header><identifier>oai:x:{i}</identifier><datestamp>2024-05-01T00:00:00Z</datestamp></header>"
         f"<metadata><oai_dc:dc {_DC}><dc:title>Rome et le Levant</dc:title>"
@@ -32,7 +33,7 @@ def _page(*years: int | None, token: str = "") -> str:
     )
     return (
         f'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><ListRecords>{records}'
-        f'<resumptionToken completeListSize="7000">{token}</resumptionToken></ListRecords></OAI-PMH>'
+        f'<resumptionToken completeListSize="{total}">{token}</resumptionToken></ListRecords></OAI-PMH>'
     )
 
 
@@ -163,3 +164,12 @@ async def test_no_records_match_is_an_empty_result() -> None:
     answer = '<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><error code="noRecordsMatch"/></OAI-PMH>'
     respx.get(OPENEDITION_OAI).respond(200, text=answer)
     assert await search_openedition_impl("levant", year_from=2024) == []
+
+
+@respx.mock
+async def test_list_that_ends_early_is_not_complete() -> None:
+    respx.get(OPENEDITION_OAI).respond(200, text=_page(1980, 2024, total=50))
+    papers = await search_openedition_impl("levant", year_from=2024)
+    assert "only 2 of 50 records were searched" in (papers[0].verification_note or "")
+    with pytest.raises(IncompleteSearchError, match="only 2 of 50 records"):
+        await search_openedition_impl("xyzzy")

@@ -30,7 +30,6 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import unquote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -153,7 +152,7 @@ def _find_doi(text: str) -> str | None:
     if not m:
         return None
     doi = m.group(0).rstrip(".,;)")
-    return normalize_doi(unquote(doi) if text.lower().startswith("http") else doi)
+    return normalize_doi(f"https://doi.org/{doi}" if text.lower().startswith("http") else doi)
 
 
 def _extract_doi(record: Mapping[str, Any]) -> str | None:

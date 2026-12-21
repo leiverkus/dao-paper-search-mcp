@@ -65,6 +65,14 @@ class Page:
     response_date: str | None
 
 
+def cut_short(read: int, total: int | None) -> bool:
+    """Whether a list ended before all announced records had been sent.
+
+    It may lose a few records while it is being read. More than that means it was cut off.
+    """
+    return total is not None and read < 0.99 * total
+
+
 def is_deleted(record: ET.Element) -> bool:
     header = record.find("oai:header", _NS)
     return header is not None and header.get("status") == "deleted"
@@ -92,6 +100,29 @@ def read_page(xml_text: str, service: str) -> Page:
         total=int(size) if size.isdigit() else None,
         response_date=root.findtext("oai:responseDate", None, _NS),
     )
+
+
+async def set_exists(
+    client: httpx.AsyncClient, url: str, set_spec: str, *, service: str, headers: dict[str, str], timeout: float
+) -> bool:
+    """Look a set up in ``ListSets``.
+
+    IAA and OpenEdition answer ``noRecordsMatch`` for unknown sets as well as for empty ones.
+    """
+    params: HttpxParams = [("verb", "ListSets")]
+    while True:
+        r = await client.get(url, params=params, headers=headers, timeout=timeout)
+        r.raise_for_status()
+        root = ET.fromstring(r.text)
+        raise_for_oai_error(root, service)
+        if root.find("oai:ListSets", _NS) is None:
+            raise UpstreamError(f"{service} sent an answer that is not an OAI-PMH set list.")
+        if any((el.text or "").strip() == set_spec for el in root.iterfind("oai:ListSets/oai:set/oai:setSpec", _NS)):
+            return True
+        token = (root.findtext("oai:ListSets/oai:resumptionToken", "", _NS) or "").strip()
+        if not token:
+            return False
+        params = [("verb", "ListSets"), ("resumptionToken", token)]
 
 
 def list_records_params(set_spec: str | None, changed_since: str | None = None) -> HttpxParams:
@@ -164,7 +195,7 @@ async def harvest(
             if paper is not None and in_years(paper.year, year_from, year_to):
                 matches.append(paper)
         log.info("%s page=%d matches=%d token=%s", service, pages, len(matches), bool(page.token))
-        if not page.token:
+        if not page.token and not cut_short(read, total):
             found = matches[:max_results]
             if len(found) < len(matches):
                 for paper in found:
@@ -173,7 +204,12 @@ async def harvest(
                         f"{SEE_THE_REST}"
                     )
             return found
-        if len(matches) >= max_results or clock.time() > deadline or (not by_year and pages >= max_pages):
+        if (
+            not page.token
+            or len(matches) >= max_results
+            or clock.time() > deadline
+            or (not by_year and pages >= max_pages)
+        ):
             break
         params = next_page_params(page.token)
 

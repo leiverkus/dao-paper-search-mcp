@@ -50,12 +50,14 @@ from .oai import (
     IncompleteSearchError,
     Page,
     ResumptionTokenError,
+    cut_short,
     in_years,
     is_deleted,
     list_records_params,
     next_page_params,
     read_page,
     record_id,
+    set_exists,
 )
 
 log = logging.getLogger(__name__)
@@ -233,18 +235,47 @@ async def _fetch_extra(client: httpx.AsyncClient, lst: OaiList) -> str | None:
     return json.dumps(await lst.fetch_extra(client)) if lst.fetch_extra else None
 
 
-def _discard_harvest(lst: OaiList) -> None:
+def _discard_harvest(lst: OaiList, owner: str, generation: int, too_long: int | None = None) -> None:
+    """Drop the harvest in progress. ``too_long`` records the size of a list that is not to be indexed."""
     with _transaction() as db:
-        db.execute("UPDATE lists SET token = NULL, read = 0, total = NULL WHERE key = ?", (lst.key,))
+        _renew_lease(db, lst, owner)
+        db.execute("DELETE FROM records WHERE key = ? AND generation = ?", (lst.key, generation))
+        db.execute(
+            "UPDATE lists SET token = NULL, read = 0, total = ?, started_at = ? WHERE key = ?",
+            (too_long, time.time(), lst.key),
+        )
+
+
+def _raise_if_too_long(lst: OaiList, size: int) -> None:
+    if lst.max_records and size > lst.max_records:
+        raise ListTooLongError(f"{lst.service}: {lst.set_spec} has {size} or more records, too many to index.")
+
+
+async def _check_empty(client: httpx.AsyncClient, lst: OaiList) -> None:
+    """Accept a list without records only if it is a set that exists.
+
+    A mistyped collection must not look like a search without hits. A whole
+    catalogue without records, or a set that had some before, is a fault of
+    the server.
+    """
+    if lst.set_spec is None or _state(lst)["generation"] is not None:
+        raise UpstreamError(f"{lst.service} has no records.")
+    if not await set_exists(
+        client, lst.url, lst.set_spec, service=lst.service, headers=lst.headers, timeout=lst.timeout
+    ):
+        raise UpstreamError(f"{lst.service} has no set {lst.set_spec}. Check the name of the collection.")
 
 
 async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> None:
     """Read the whole list, or the rest of it if an earlier harvest was cut short."""
-    extra = await _fetch_extra(client, lst)
     state = _state(lst)
+    if time.time() - (state["started_at"] or 0) < FULL_HARVEST_SECONDS:
+        _raise_if_too_long(lst, state["total"] or 0)  # found out earlier
+    extra = await _fetch_extra(client, lst)
     generation = (state["generation"] or 0) + 1
     token: str | None = state["token"]
     resumed = token is not None
+    read, total = (state["read"], state["total"]) if resumed else (0, None)
     while True:
         try:
             page = await _get_page(client, lst, token, None)
@@ -253,38 +284,46 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
                 raise
             log.info("%s: the stored token has expired, starting over", lst.key)
             token, resumed = None, False
+            read, total = 0, None
             continue
-        if token is None and lst.max_records and (page.total or 0) > lst.max_records:
-            raise ListTooLongError(f"{lst.service}: {lst.set_spec} has {page.total} records, too many to index.")
+        read += len(page.records)
+        total = total or page.total
+        # Not every server announces the size, or not on the first page.
+        size = max(read, page.total or 0)
+        try:
+            _raise_if_too_long(lst, size)
+        except ListTooLongError:
+            _discard_harvest(lst, owner, generation, too_long=size)
+            raise
         with _transaction() as db:
             _renew_lease(db, lst, owner)
             if token is None:
                 db.execute("DELETE FROM records WHERE key = ? AND generation = ?", (lst.key, generation))
                 db.execute(
-                    "UPDATE lists SET read = 0, total = ?, started_at = ?, next_changed_since = ? WHERE key = ?",
-                    (page.total, time.time(), _day_before(page.response_date), lst.key),
+                    "UPDATE lists SET started_at = ?, next_changed_since = ? WHERE key = ?",
+                    (time.time(), _day_before(page.response_date), lst.key),
                 )
             _store(db, lst, generation, page.records)
             db.execute(
-                "UPDATE lists SET token = ?, read = read + ? WHERE key = ?", (page.token, len(page.records), lst.key)
+                "UPDATE lists SET token = ?, read = ?, total = ? WHERE key = ?", (page.token, read, total, lst.key)
             )
         token = page.token
         if token is None:
             break
 
-    state = _state(lst)
-    read, total = state["read"], state["total"]
-    # The list may lose a few records while it is being read. More than that means it was cut off.
-    if not read or (total and read < 0.99 * total):
-        _discard_harvest(lst)
+    try:
+        if cut_short(read, total):
+            raise UpstreamError(f"{lst.service} ended the list after {read} of {total} records.")
         if not read:
-            raise UpstreamError(f"{lst.service} has no records{f' in {lst.set_spec}' if lst.set_spec else ''}.")
-        raise UpstreamError(f"{lst.service} ended the list after {read} of {total} records.")
+            await _check_empty(client, lst)
+    except Exception:
+        _discard_harvest(lst, owner, generation)
+        raise
     with _transaction() as db:
         _renew_lease(db, lst, owner)
         db.execute(
             "UPDATE lists SET generation = ?, harvested_at = started_at, refreshed_at = started_at, "
-            "changed_since = next_changed_since, extra = ?, read = 0, total = NULL, failed_at = 0 WHERE key = ?",
+            "changed_since = CASE WHEN read > 0 THEN next_changed_since END, extra = ?, read = 0, total = NULL, failed_at = 0 WHERE key = ?",
             (generation, extra, lst.key),
         )
         db.execute("DELETE FROM records WHERE key = ? AND generation <> ?", (lst.key, generation))
@@ -292,20 +331,28 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
 
 
 async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) -> None:
-    """Fetch what has changed since the last time. Can be repeated if cut short."""
+    """Fetch what has changed since the last time. Can be repeated if cut short.
+
+    A list that was empty so far has no ``changed_since`` and is read from the start.
+    """
     started_at = time.time()
     state = _state(lst)
     extra = await _fetch_extra(client, lst)
     page = await _get_page(client, lst, None, state["changed_since"])
     changed_since = _day_before(page.response_date)
+    read, total = 0, None
     while True:
+        read += len(page.records)
+        total = total or page.total
+        if not page.token and cut_short(read, total):
+            raise UpstreamError(f"{lst.service} ended the list of changes after {read} of {total} records.")
         with _transaction() as db:
             _renew_lease(db, lst, owner)
             _store(db, lst, state["generation"], page.records)
             if not page.token:
                 db.execute(
                     "UPDATE lists SET refreshed_at = ?, changed_since = ?, extra = ?, failed_at = 0 WHERE key = ?",
-                    (started_at, changed_since, extra, lst.key),
+                    (started_at, changed_since if read else state["changed_since"], extra, lst.key),
                 )
                 return
         page = await _get_page(client, lst, page.token, None)
