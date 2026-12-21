@@ -278,6 +278,17 @@ async def test_harvest_that_lost_its_lease_writes_nothing_more(server, monkeypat
     assert len(await search) == 5
 
 
+async def test_index_with_another_schema_is_built_again(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    with closing(sqlite3.connect(oai_cache_dir / "oai-index.sqlite3")) as db, db:
+        db.execute("DROP TABLE records")
+        db.execute("CREATE TABLE records (key TEXT, generation INTEGER, id TEXT, xml TEXT NOT NULL)")
+        db.execute("PRAGMA user_version = 2")
+    server.deleted[2] = "2026-01-01"
+    papers = await search_propylaeum_impl("rom")
+    assert (len(papers), papers[0].verification_note) == (4, None)
+
+
 async def test_unusable_index_file_is_explained(server, oai_cache_dir) -> None:
     oai_cache_dir.mkdir(parents=True)
     (oai_cache_dir / "oai-index.sqlite3").write_text("not a database " * 100)

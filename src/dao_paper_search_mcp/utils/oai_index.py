@@ -34,6 +34,7 @@ import time
 import uuid
 import weakref
 import xml.etree.ElementTree as ET
+import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -70,7 +71,6 @@ RETRY_SECONDS = 600.0  # after a failed update
 _LEASE_SECONDS = 90.0  # renewed with every page
 _LEASE_POLL_SECONDS = 1.0
 
-_SCHEMA_VERSION = 2
 _SCHEMA = """
 CREATE TABLE lists (
     key TEXT PRIMARY KEY,
@@ -97,6 +97,8 @@ CREATE TABLE records (
 );
 CREATE TABLE leases (url TEXT PRIMARY KEY, owner TEXT, renewed_at REAL);
 """
+# Changes with the schema. An index with another version is built again.
+_SCHEMA_VERSION = zlib.crc32(_SCHEMA.encode()) & 0x7FFFFFFF
 
 
 class ListTooLongError(IncompleteSearchError):
