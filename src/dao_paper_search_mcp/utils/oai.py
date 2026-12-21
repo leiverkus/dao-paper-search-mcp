@@ -38,7 +38,7 @@ class IncompleteSearchError(PaperSearchError):
 
 
 class ResumptionTokenError(UpstreamError):
-    """The server no longer accepts the token for the next page."""
+    """The server no longer accepts the token for the next page, or it leads nowhere."""
 
 
 def raise_for_oai_error(root: ET.Element, service: str) -> None:
@@ -63,6 +63,31 @@ class Page:
     token: str | None  # for the next page; None on the last one
     total: int | None  # length of the whole list, if the server says so
     response_date: str | None
+
+
+class Tally:
+    """Compares the records received with the size the server announced.
+
+    Counted are different records: if the list shifts while it is being read,
+    one record can come twice and another one not at all. The size can come
+    late or change on the way, and the largest one counts.
+    """
+
+    def __init__(self, total: int = 0, seen: set[str] | None = None) -> None:
+        self.total = total  # 0 if unknown
+        self._seen = seen or set()  # identifiers, those of deleted records included
+
+    def add(self, page: Page) -> None:
+        self._seen.update(record_id(r) for r in page.records)
+        self.total = max(self.total, page.total or 0)
+
+    @property
+    def read(self) -> int:
+        return len(self._seen)
+
+    @property
+    def missing(self) -> int:
+        return max(self.total - self.read, 0)
 
 
 def is_deleted(record: ET.Element) -> bool:
@@ -102,6 +127,7 @@ async def set_exists(
     IAA and OpenEdition answer ``noRecordsMatch`` for unknown sets as well as for empty ones.
     """
     params: HttpxParams = [("verb", "ListSets")]
+    requested: str | None = None
     while True:
         r = await client.get(url, params=params, headers=headers, timeout=timeout)
         r.raise_for_status()
@@ -114,6 +140,8 @@ async def set_exists(
         token = (root.findtext("oai:ListSets/oai:resumptionToken", "", _NS) or "").strip()
         if not token:
             return False
+        check_next_token(token, requested, service)
+        requested = token
         params = [("verb", "ListSets"), ("resumptionToken", token)]
 
 
@@ -125,6 +153,12 @@ def list_records_params(set_spec: str | None, changed_since: str | None = None) 
     if changed_since is not None:
         params.append(("from", changed_since))
     return params
+
+
+def check_next_token(page_token: str | None, requested: str | None, service: str) -> None:
+    """Guard against reading the same page forever."""
+    if page_token and page_token == requested:
+        raise ResumptionTokenError(f"{service} sent the same page token twice.")
 
 
 def next_page_params(token: str) -> HttpxParams:
@@ -169,8 +203,8 @@ async def harvest(
     clock = asyncio.get_running_loop()
     deadline = clock.time() + budget_seconds
     matches: list[DAOPaper] = []
-    total: int | None = None
-    pages = read = 0
+    tally = Tally()
+    pages = 0
     while True:
         try:
             async with asyncio.timeout_at(deadline):
@@ -180,14 +214,13 @@ async def harvest(
         r.raise_for_status()
         page = read_page(r.text, service)
         pages += 1
-        read += len(page.records)
-        total = total or page.total
+        tally.add(page)
         for record in page.records:
             paper = None if is_deleted(record) else to_paper(record)
             if paper is not None and in_years(paper.year, year_from, year_to):
                 matches.append(paper)
         log.info("%s page=%d matches=%d token=%s", service, pages, len(matches), bool(page.token))
-        if not page.token and read >= (total or 0):
+        if not page.token and not tally.missing:
             found = matches[:max_results]
             if len(found) < len(matches):
                 for paper in found:
@@ -205,7 +238,7 @@ async def harvest(
             break
         params = next_page_params(page.token)
 
-    extent = f"{service}: only {read} of {total or 'an unknown number of'} records were searched"
+    extent = f"{service}: only {tally.read} of {tally.total or 'an unknown number of'} records were searched"
     if not matches:
         raise IncompleteSearchError(f"{extent}, without a match. The rest was not read; this is not an empty result.")
     for paper in matches:

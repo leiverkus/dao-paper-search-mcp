@@ -50,6 +50,8 @@ from .oai import (
     IncompleteSearchError,
     Page,
     ResumptionTokenError,
+    Tally,
+    check_next_token,
     in_years,
     is_deleted,
     list_records_params,
@@ -89,7 +91,8 @@ CREATE TABLE lists (
     total INTEGER
 );
 CREATE TABLE records (
-    key TEXT, generation INTEGER, id TEXT, xml TEXT NOT NULL,
+    key TEXT, generation INTEGER, id TEXT,
+    xml TEXT,                       -- NULL if the record is deleted, kept to count it once
     PRIMARY KEY (key, generation, id)
 );
 CREATE TABLE leases (url TEXT PRIMARY KEY, owner TEXT, renewed_at REAL);
@@ -114,7 +117,9 @@ class OaiList:
     set_spec: str | None = None
     timeout: float = 30.0
     reports_deletions: bool = True
-    max_records: int | None = None  # that may be read at once, by the first harvest or an update
+    # Longer lists are not indexed, because the first harvest would take too long.
+    # An index may grow beyond this: it stays complete, and updates are short.
+    max_records: int | None = None
     # Data the parser needs besides the records, fetched with each update.
     # Must be JSON-serialisable.
     fetch_extra: Callable[[httpx.AsyncClient], Awaitable[Any]] | None = None
@@ -205,11 +210,8 @@ def _renew_lease(db: sqlite3.Connection, lst: OaiList, owner: str) -> None:
 
 def _store(db: sqlite3.Connection, lst: OaiList, generation: int, records: list[ET.Element]) -> None:
     for record in records:
-        row = (lst.key, generation, record_id(record))
-        if is_deleted(record):
-            db.execute("DELETE FROM records WHERE key = ? AND generation = ? AND id = ?", row)
-        else:
-            db.execute("INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)", (*row, ET.tostring(record, "unicode")))
+        xml = None if is_deleted(record) else ET.tostring(record, "unicode")
+        db.execute("INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)", (lst.key, generation, record_id(record), xml))
 
 
 def _day_before(response_date: str | None) -> str:
@@ -228,7 +230,9 @@ async def _get_page(client: httpx.AsyncClient, lst: OaiList, token: str | None, 
     params = next_page_params(token) if token else list_records_params(lst.set_spec, changed_since)
     r = await client.get(lst.url, params=params, headers=lst.headers, timeout=lst.timeout)
     r.raise_for_status()
-    return read_page(r.text, lst.service)
+    page = read_page(r.text, lst.service)
+    check_next_token(page.token, token, lst.service)
+    return page
 
 
 async def _fetch_extra(client: httpx.AsyncClient, lst: OaiList) -> str | None:
@@ -253,7 +257,10 @@ def _raise_if_too_long(lst: OaiList, size: int) -> None:
 
 def _has_records(lst: OaiList) -> bool:
     with _transaction() as db:
-        return db.execute("SELECT 1 FROM records WHERE key = ? LIMIT 1", (lst.key,)).fetchone() is not None
+        return (
+            db.execute("SELECT 1 FROM records WHERE key = ? AND xml NOT NULL LIMIT 1", (lst.key,)).fetchone()
+            is not None
+        )
 
 
 async def _check_empty(client: httpx.AsyncClient, lst: OaiList) -> None:
@@ -280,7 +287,11 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
     generation = (state["generation"] or 0) + 1
     token: str | None = state["token"]
     resumed = token is not None
-    read, total = (state["read"], state["total"]) if resumed else (0, None)
+    tally = Tally()
+    if resumed:
+        with _transaction() as db:
+            stored = db.execute("SELECT id FROM records WHERE key = ? AND generation = ?", (lst.key, generation))
+            tally = Tally(state["total"] or 0, {row["id"] for row in stored})
     while True:
         try:
             page = await _get_page(client, lst, token, None)
@@ -289,12 +300,10 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
                 raise
             log.info("%s: the stored token has expired, starting over", lst.key)
             token, resumed = None, False
-            read, total = 0, None
+            tally = Tally()
             continue
-        read += len(page.records)
-        total = total or page.total
-        # Not every server announces the size, or not on the first page.
-        size = max(read, page.total or 0)
+        tally.add(page)
+        size = max(tally.read, tally.total)
         try:
             _raise_if_too_long(lst, size)
         except ListTooLongError:
@@ -310,7 +319,8 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
                 )
             _store(db, lst, generation, page.records)
             db.execute(
-                "UPDATE lists SET token = ?, read = ?, total = ? WHERE key = ?", (page.token, read, total, lst.key)
+                "UPDATE lists SET token = ?, read = ?, total = ? WHERE key = ?",
+                (page.token, tally.read, tally.total, lst.key),
             )
         token = page.token
         if token is None:
@@ -319,10 +329,9 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
     try:
         # A few records may vanish while the list is being read. The searches then say
         # so, and the next update reads the list again. More means that it was cut off.
-        missing = max((total or 0) - read, 0)
-        if missing > 0.01 * (total or 0):
-            raise UpstreamError(f"{lst.service} ended the list after {read} of {total} records.")
-        if not read:
+        if tally.missing > 0.01 * tally.total:
+            raise UpstreamError(f"{lst.service} ended the list after {tally.read} of {tally.total} records.")
+        if not tally.read:
             await _check_empty(client, lst)
     except Exception:
         _discard_harvest(lst, owner, generation)
@@ -333,30 +342,24 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
             "UPDATE lists SET generation = ?, harvested_at = started_at, refreshed_at = started_at, "
             "changed_since = CASE WHEN read > 0 AND ? = 0 THEN next_changed_since END, missing = ?, "
             "extra = ?, read = 0, total = NULL, failed_at = 0 WHERE key = ?",
-            (generation, missing, missing, extra, lst.key),
+            (generation, tally.missing, tally.missing, extra, lst.key),
         )
         db.execute("DELETE FROM records WHERE key = ? AND generation <> ?", (lst.key, generation))
-    log.info("%s: harvest complete, %d records", lst.key, read)
+    log.info("%s: harvest complete, %d records", lst.key, tally.read)
 
 
 async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) -> None:
-    """Fetch what has changed since the last time. Can be repeated if cut short.
-
-    The list may grow beyond ``max_records`` this way: that limits the time a
-    harvest takes, and a complete index is better than a partial search.
-    """
+    """Fetch what has changed since the last time. Can be repeated if cut short."""
     started_at = time.time()
     state = _state(lst)
     extra = await _fetch_extra(client, lst)
     page = await _get_page(client, lst, None, state["changed_since"])
     changed_since = _day_before(page.response_date)
-    read, total = 0, None
+    tally = Tally()
     while True:
-        read += len(page.records)
-        total = total or page.total
-        _raise_if_too_long(lst, max(read, page.total or 0))
-        if not page.token and read < (total or 0):
-            raise UpstreamError(f"{lst.service} ended the list of changes after {read} of {total} records.")
+        tally.add(page)
+        if not page.token and tally.missing:
+            raise UpstreamError(f"{lst.service} ended the list of changes after {tally.read} of {tally.total} records.")
         with _transaction() as db:
             _renew_lease(db, lst, owner)
             _store(db, lst, state["generation"], page.records)
@@ -542,7 +545,8 @@ async def search_index(
         for lst in lists:
             with _transaction() as db:
                 rows = db.execute(
-                    "SELECT id, xml FROM records JOIN lists USING (key, generation) WHERE key = ? ORDER BY id",
+                    "SELECT id, xml FROM records JOIN lists USING (key, generation) "
+                    "WHERE key = ? AND xml NOT NULL ORDER BY id",
                     (lst.key,),
                 ).fetchall()
             extra = json.loads(_state(lst)["extra"] or "null")

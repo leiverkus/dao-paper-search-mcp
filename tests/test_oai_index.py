@@ -37,6 +37,9 @@ class FakeServer:
         self.expired_tokens = False
         self.sets = ["publication:atiqot", "journals:syria"]  # sent on two pages by ListSets
         self.announce_from = 0  # offset of the first page that says how long the list is
+        self.announce_at_the_end = 0  # the same, but only on the last page
+        self.shift = False  # one record is sent twice instead of another
+        self.same_token = False
         self.announce = 0  # records announced in excess of those delivered
         self.hold_after: int | None = None  # requests to answer before holding back the others
         self.released = asyncio.Event()
@@ -83,8 +86,15 @@ class FakeServer:
         following = f"offset={offset + 2}" if offset + 2 < len(numbers) else ""
         if following and since:
             following += f",from={since}"
-        body = "".join(self._record(n) for n in numbers[offset : offset + 2])
+        sent = numbers[offset : offset + 2]
+        if self.shift and offset == 2:
+            sent[0] = numbers[1]
+        if self.same_token and token:
+            following = token
+        body = "".join(self._record(n) for n in sent)
         size = len(numbers) + self.announce
+        if not following:
+            size += self.announce_at_the_end
         announced = f' completeListSize="{size}"' if offset >= self.announce_from else ""
         return self._answer(
             f"<ListRecords>{body}<resumptionToken{announced}>{following}</resumptionToken></ListRecords>"
@@ -354,6 +364,69 @@ async def test_update_that_lacks_one_record_of_many_is_not_complete(server, oai_
     assert (await search_propylaeum_impl("rom"))[0].year == 2021
 
 
+@pytest.mark.parametrize("fault", [{"announce_at_the_end": 1}, {"shift": True}])
+async def test_missing_record_is_noticed(server, oai_cache_dir, fault) -> None:
+    """The size grows on the last page, or a record comes twice and hides that another one is missing."""
+    for number in range(6, 151):
+        server.put(number, 2016)
+    for name, value in fault.items():
+        setattr(server, name, value)
+    papers = await search_propylaeum_impl("rom", max_results=200)
+    assert "did not send 1 of the records it announced" in (papers[0].verification_note or "")
+
+    for name in fault:
+        setattr(server, name, 0)
+    _age(oai_cache_dir, _DAY + 60)
+    assert (await search_propylaeum_impl("rom", max_results=200))[0].verification_note is None
+
+    for number in range(200, 204):
+        server.put(number, 2020, day="2026-06-10")
+    for name, value in fault.items():
+        setattr(server, name, value)
+    _age(oai_cache_dir, _DAY + 60)
+    papers = await search_propylaeum_impl("rom")
+    assert "ended the list of changes after" in (papers[0].verification_note or "")
+
+
+async def test_interrupted_harvest_counts_on(server) -> None:
+    server.deleted[1] = "2026-01-01"
+    server.fail_after = 2
+    with pytest.raises(httpx.HTTPStatusError):
+        await search_propylaeum_impl("rom")
+    server.fail_after = None
+    papers = await search_propylaeum_impl("rom")
+    assert (len(papers), papers[0].verification_note) == (4, None)
+
+
+async def test_interrupted_harvest_counts_a_repeated_deletion_once(server) -> None:
+    server.deleted[2] = "2026-01-01"
+    server.fail_after = 1
+    with pytest.raises(httpx.HTTPStatusError):
+        await search_propylaeum_impl("rom")
+    server.fail_after = None
+    server.shift = True  # the deletion comes again, and record 3 does not come
+    with pytest.raises(UpstreamError, match="ended the list after 4 of 5 records"):
+        await search_propylaeum_impl("rom")
+
+
+async def test_deleted_record_can_come_back(server, oai_cache_dir) -> None:
+    server.deleted[2] = "2026-01-01"
+    assert len(await search_propylaeum_impl("rom")) == 4
+    del server.deleted[2]
+    server.put(2, 2012, day="2026-06-10")
+    _age(oai_cache_dir, _DAY + 60)
+    assert len(await search_propylaeum_impl("rom")) == 5
+
+
+async def test_repeated_token_does_not_loop(server) -> None:
+    server.same_token = True
+    for _ in range(2):
+        with pytest.raises(UpstreamError, match="same page token twice"):
+            await asyncio.wait_for(search_propylaeum_impl("rom"), 5)
+    server.same_token = False
+    assert len(await search_propylaeum_impl("rom")) == 5
+
+
 async def test_maintenance_page_is_not_an_update_without_changes(server, oai_cache_dir) -> None:
     await search_propylaeum_impl("rom")
     server.requests.clear()
@@ -521,21 +594,15 @@ async def test_openedition_journal_may_grow_beyond_the_limit(openedition, monkey
     assert (len(papers), papers[0].verification_note) == (6, None)
 
 
-@pytest.mark.parametrize("announce_from", [0, 99])
-async def test_openedition_update_beyond_the_limit_is_given_up(
-    openedition, monkeypatch, oai_cache_dir, announce_from
-) -> None:
+async def test_openedition_update_longer_than_the_limit_is_completed(openedition, monkeypatch, oai_cache_dir) -> None:
+    """It must not fail every day at the same point."""
     monkeypatch.setattr("dao_paper_search_mcp.adapters.openedition._MAX_INDEXED", 5)
     await search_openedition_impl("rom", collection="journals:syria")
-    openedition.announce_from = announce_from
     for number in range(6, 30):
         openedition.put(number, 2020, day="2026-06-10")
-    openedition.requests.clear()
     _age(oai_cache_dir, _DAY + 60)
-    papers = await search_openedition_impl("rom", collection="journals:syria")
-    assert "could not be updated" in (papers[0].verification_note or "")
-    assert "too many to index" in (papers[0].verification_note or "")
-    assert len(openedition.requests) <= 3
+    papers = await search_openedition_impl("rom", max_results=50, collection="journals:syria")
+    assert (len(papers), papers[0].verification_note) == (29, None)
 
 
 async def test_openedition_journal_that_was_empty_and_is_too_long(openedition, monkeypatch, oai_cache_dir) -> None:
