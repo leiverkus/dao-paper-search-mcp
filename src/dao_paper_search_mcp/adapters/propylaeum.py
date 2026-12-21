@@ -114,9 +114,8 @@ def _classify_identifiers(
         s = text.strip()
         if not s:
             continue
-        doi_url_m = _DOI_URL_RE.match(s)
-        if doi_url_m:
-            d = normalize_doi(doi_url_m.group(1))
+        if _DOI_URL_RE.match(s):
+            d = normalize_doi(s)
             if d:
                 doi = d
             continue

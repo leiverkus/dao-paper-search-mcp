@@ -145,6 +145,22 @@ def _build_open_access_url(record: Mapping[str, Any]) -> str | None:
 
 
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
+_WHOLE_DOI_RE = re.compile(r"10\.\d{4,9}/\S+")
+
+
+def _find_doi(text: str) -> str | None:
+    """Read a DOI or resolver URL as it is; otherwise look for a DOI in the text."""
+    whole = normalize_doi(text)
+    if whole and _WHOLE_DOI_RE.fullmatch(whole):
+        return whole
+    m = _DOI_RE.search(text)
+    if not m:
+        return None
+    doi = m.group(0)
+    # Punctuation of the surrounding text; a bracket opened within the DOI belongs to it.
+    while doi.endswith((".", ",", ";")) or (doi.endswith(")") and doi.count(")") > doi.count("(")):
+        doi = doi[:-1]
+    return normalize_doi(f"https://doi.org/{doi}" if text.lower().startswith("http") else doi)
 
 
 def _extract_doi(record: Mapping[str, Any]) -> str | None:
@@ -157,19 +173,17 @@ def _extract_doi(record: Mapping[str, Any]) -> str | None:
     for key in ("DOI", "doi"):
         val = record.get(key)
         if val:
-            s = str(val).strip()
-            s = s.removeprefix("https://doi.org/").removeprefix("http://doi.org/")
-            m = _DOI_RE.search(s)
-            if m:
-                return normalize_doi(m.group(0).rstrip(".,;)"))
+            doi = _find_doi(str(val).strip())
+            if doi:
+                return doi
     for url in record.get("urls") or []:
         if isinstance(url, dict):
             href = url.get("url") or url.get("href") or ""
         else:
             href = str(url)
-        m = _DOI_RE.search(href)
-        if m:
-            return normalize_doi(m.group(0).rstrip(".,;)"))
+        doi = _find_doi(href)
+        if doi:
+            return doi
     return None
 
 

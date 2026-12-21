@@ -38,9 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say in `verification_note` how much was searched.
 - `search_iaa` takes the year of *Qadum* articles from the portal's volume list. Some
   articles of volume 1 (2025) carry a date in 2024.
-- A mistyped `collection` is reported as an error instead of `[]`.
+- A mistyped `collection` is reported as an error instead of `[]`. An existing set without
+  records is not an error.
 - The docstring of `search_openedition` named *Semitica* and *Topoi*, which its server
   does not have.
+- **A maintenance page sent with HTTP 200 passed for an empty result or the end of the
+  list** in `search_openedition`, `search_propylaeum`, `search_iaa` and `search_arxiv`. It is
+  now an error. If a server sends fewer records than it announced, that is an error or is
+  said in `verification_note`.
+- The 40 seconds for reading part of an OpenEdition set are now a limit. A request that was
+  already running could exceed them by up to 30 seconds.
+- **DOIs with characters such as `#`, `?` or `<` gave broken links**, in citations and in
+  `landing_page_url`. They are now percent-encoded there. In the other direction, a DOI taken
+  from a URL is decoded, and the URL's query and fragment are left out, so that
+  `search_crossref` finds `https://doi.org/10.…/…%23…?utm_source=…`. `search_zenon` no
+  longer cuts off a closing bracket that belongs to the DOI.
 
 ## [1.2.1] - 2026-12-21
 

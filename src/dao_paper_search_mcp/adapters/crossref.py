@@ -47,7 +47,7 @@ from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 
 log = logging.getLogger(__name__)
 
@@ -190,7 +190,7 @@ def _item_to_paper(item: Mapping[str, Any]) -> DAOPaper | None:
     year = _extract_year(item)
     pages = (item.get("page") or "").strip() or None
     journal = _format_journal_or_volume(item)
-    landing_page_url = (item.get("URL") or "").strip() or f"https://doi.org/{doi}"
+    landing_page_url = (item.get("URL") or "").strip() or doi_url(doi)
     language = (item.get("language") or "und").strip().lower() or "und"
     abstract = _strip_jats(item.get("abstract"))
 

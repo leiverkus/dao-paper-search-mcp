@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -147,9 +148,8 @@ def _classify_identifiers(
         if not s or s.startswith("info:") or s.startswith("urn:"):
             continue
 
-        doi_m = _DOI_URL_RE.match(s)
-        if doi_m:
-            d = normalize_doi(doi_m.group(1))
+        if _DOI_URL_RE.match(s):
+            d = normalize_doi(s)
             if d and doi is None:
                 doi = d
             continue
@@ -316,6 +316,7 @@ async def search_openedition_impl(
     year_to: int | None = None,
 ) -> list[DAOPaper]:
     """Search single journals in the local index, or a part of a larger set."""
+    began = time.monotonic()
     set_specs = _resolve_set_specs(collection)
     tokens = _query_tokens(query)
     log.info("openedition.search query=%r tokens=%s sets=%s years=%s-%s", query, tokens, set_specs, year_from, year_to)
@@ -352,7 +353,7 @@ async def search_openedition_impl(
             year_from=year_from,
             year_to=year_to,
             max_pages=_MAX_PAGES,
-            budget_seconds=_BUDGET_SECONDS,
+            budget_seconds=_BUDGET_SECONDS - (time.monotonic() - began),
         )
 
 

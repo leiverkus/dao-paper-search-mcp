@@ -38,11 +38,12 @@ import xml.etree.ElementTree as ET
 import httpx
 from mcp.server.mcpserver import MCPServer
 
+from ..errors import UpstreamError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 
 log = logging.getLogger(__name__)
 
@@ -165,7 +166,7 @@ def _entry_to_paper(entry: ET.Element) -> DAOPaper | None:
     # carries the prefixed legacy convention used elsewhere.
     if doi:
         doi_or_id = doi
-        landing_page_url = f"https://doi.org/{doi}"
+        landing_page_url = doi_url(doi)
         status = PublicationStatus.PUBLISHED
     else:
         doi_or_id = f"arxiv:{arxiv_id}"
@@ -263,11 +264,13 @@ def _build_params(
 def _parse_atom(xml_text: str) -> list[DAOPaper]:
     """Walk every ``atom:entry`` in the response into ``DAOPaper`` objects.
 
-    Malformed XML raises ``ET.ParseError`` to the caller — an empty
-    feed is a legitimate "no results"; an unparseable feed is an
-    upstream regression worth surfacing.
+    Malformed XML raises ``ET.ParseError`` to the caller, and XML that is no
+    feed ``UpstreamError`` — an empty feed is a legitimate "no results";
+    anything else is an upstream regression worth surfacing.
     """
     root = ET.fromstring(xml_text)
+    if root.tag != f"{{{_NS['atom']}}}feed":
+        raise UpstreamError("arXiv sent an answer that is not a result list.")
     papers: list[DAOPaper] = []
     for entry in root.findall("atom:entry", _NS):
         p = _entry_to_paper(entry)

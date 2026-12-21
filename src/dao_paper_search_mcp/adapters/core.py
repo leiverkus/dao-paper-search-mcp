@@ -38,7 +38,7 @@ from ..errors import PaperSearchError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 
 log = logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ def _work_to_paper(work: Mapping[str, Any]) -> DAOPaper | None:
 
     if doi:
         doi_or_id = doi
-        landing_page_url = f"https://doi.org/{doi}"
+        landing_page_url = doi_url(doi)
     elif core_id:
         doi_or_id = f"core:{core_id}"
         landing_page_url = f"https://core.ac.uk/works/{core_id}"

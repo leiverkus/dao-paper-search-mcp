@@ -40,7 +40,7 @@ from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
-from ..utils.doi import normalize_doi
+from ..utils.doi import doi_url, normalize_doi
 
 log = logging.getLogger(__name__)
 
@@ -169,7 +169,8 @@ def _open_access_url(work: Mapping[str, Any]) -> str | None:
 
 
 def _work_to_paper(work: Mapping[str, Any]) -> DAOPaper | None:
-    doi = normalize_doi(work.get("doi"))
+    # OpenAlex puts the DOI behind the resolver's address without encoding it.
+    doi = normalize_doi((work.get("doi") or "").removeprefix("https://doi.org/"))
     openalex_id = _strip_openalex_id_prefix(work.get("id"))
     if not doi and not openalex_id:
         # Neither identifier present — drop. We need at least one
@@ -191,7 +192,7 @@ def _work_to_paper(work: Mapping[str, Any]) -> DAOPaper | None:
     # in this codebase: ``"openalex:W123"`` when no DOI, else the raw DOI.
     if doi:
         doi_or_id = doi
-        landing_page_url = f"https://doi.org/{doi}"
+        landing_page_url = doi_url(doi)
     else:
         doi_or_id = f"openalex:{openalex_id}"
         landing_page_url = f"https://openalex.org/{openalex_id}"
