@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import MCPServer
 
+from ..errors import UpstreamError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
@@ -264,6 +265,9 @@ async def search_biorxiv_impl(
         r = await c.get(EUROPEPMC_API, params=params, headers=headers, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         data = r.json()
+        # Europe PMC reports a refused query as HTTP 200 with errCode/errMsg.
+        if data.get("errCode"):
+            raise UpstreamError(f"Europe PMC refused the query: {data['errCode']} {data.get('errMsg', '')}".rstrip())
         # Europe PMC nests results under ``resultList.result``.
         result_list = (data.get("resultList") or {}).get("result") or []
         log.info("biorxiv.search raw_hits=%d total=%s", len(result_list), data.get("hitCount"))

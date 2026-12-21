@@ -56,6 +56,7 @@ from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
+from ..utils.oai import raise_for_oai_error
 
 log = logging.getLogger(__name__)
 
@@ -382,6 +383,7 @@ def _parse_page(
     ``None`` when the list is exhausted (or absent in the response).
     """
     root = ET.fromstring(xml_text)
+    raise_for_oai_error(root, "IAA OAI-PMH")
     matches: list[DAOPaper] = []
     list_records = root.find("oai:ListRecords", _NS)
     if list_records is None:

@@ -66,6 +66,7 @@ from ..models import Audit, DAOPaper, Identifiers, PublicationStatus
 from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
+from ..utils.oai import raise_for_oai_error
 
 log = logging.getLogger(__name__)
 
@@ -327,6 +328,7 @@ def _parse_page(
 ) -> tuple[list[DAOPaper], str | None]:
     """Parse one OAI-PMH response page; return (matches, resumption_token)."""
     root = ET.fromstring(xml_text)
+    raise_for_oai_error(root, "OpenEdition OAI-PMH")
     matches: list[DAOPaper] = []
     list_records = root.find("oai:ListRecords", _NS)
     if list_records is None:

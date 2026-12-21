@@ -34,6 +34,7 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import MCPServer
 
+from ..errors import PaperSearchError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils.contact import CONTACT_EMAIL
@@ -57,7 +58,7 @@ _AGGREGATOR_SUBSTRINGS = (
 )
 
 
-class CoreMissingApiKey(RuntimeError):
+class CoreMissingApiKey(PaperSearchError):
     """Raised when ``CORE_API_KEY`` is unset.
 
     Distinct from upstream errors so the agent can surface a clear

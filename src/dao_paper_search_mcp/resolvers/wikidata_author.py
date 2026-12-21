@@ -331,10 +331,12 @@ async def resolve_author_impl(
         return hit
 
     async def _run(c: httpx.AsyncClient) -> ResolvedAuthor:
+        failed: list[str] = []
         try:
             wd = await _query_wikidata(name_string, domain_hint, c)
         except httpx.HTTPError as e:
             log.warning("wikidata error: %s", e)
+            failed.append("Wikidata")
             wd = []
         if wd:
             # If only one candidate: return it. If multiple: pack the
@@ -348,9 +350,21 @@ async def resolve_author_impl(
             gnd = await _query_gnd(name_string, domain_hint, c)
         except httpx.HTTPError as e:
             log.warning("gnd error: %s", e)
+            failed.append("GND")
             gnd = []
         if gnd:
+            if failed:
+                gnd[0].verification_note = f"{gnd[0].verification_note} Wikidata could not be queried."
             return gnd[0]
+        if failed:
+            return ResolvedAuthor(
+                name_canonical=name_string,
+                source="unresolved",
+                verification_note=(
+                    f"Lookup incomplete: {' and '.join(failed)} could not be queried. "
+                    "This says nothing about whether the author exists; retry later."
+                ),
+            )
         return ResolvedAuthor(
             name_canonical=name_string,
             source="unresolved",

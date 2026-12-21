@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`search_ixtheo` always returned `[]`.** It sent `title all "…"`, which the BSZ
+  server refuses. It now searches the title keyword index (`pica.tit`). The docstring
+  no longer promises a full-text search, which never took place.
+- **`search_gnomon` returned `[]` whenever a year was given; `search_ixtheo` had the
+  same defect.** Neither server accepts `<=` or `>=`. Year ranges are now applied
+  server-side through `pica.jhr`. Records without a publication year are left out
+  when a year filter is set.
+- **Refused SRU queries were reported as "no hits".** Both adapters now raise an error
+  with the diagnostic code, its message and the CQL. Zero hits still returns `[]`.
+- **`search_ixtheo` and `search_gnomon` never read past the first 20 records.** The
+  servers do not send `nextRecordPosition`, on which paging relied. The next page is
+  now derived from the hit count, up to the existing cap of 60 records.
+- **Matching records were dropped by the client-side word filter.** It did not see
+  subtitles and compared spelling literally. It now covers all title, person, series,
+  subject and abstract fields and ignores diacritics, punctuation and `ß`/`ss`. For
+  "Landverheissung", 54 of 64 server hits are kept instead of 9.
+- **Error messages did not reach the client.** Since the move to `mcp` 2.x (1.1.0) the
+  SDK replaces the text of every exception other than `ToolError` with "Error
+  executing tool …", which hid the `CORE_API_KEY` hint, among others. All tools now
+  report missing configuration, refused queries, HTTP errors, timeouts and unreadable
+  answers in plain text. Unexpected exceptions stay generic.
+- **Other services' errors were reported as "no hits".** OAI-PMH errors
+  (`search_iaa`, `search_propylaeum`, `search_openedition`) and Europe PMC errors
+  (`search_biorxiv`) are now raised. `resolve_author` says so when Wikidata or GND
+  could not be queried, instead of "No match".
+
+### Added
+
+- Live tests for the SRU queries (`tests/test_sru_live.py`), deselected in CI.
+
 ## [1.2.0] - 2026-10-27
 
 Minor release: `search_crossref` looks a DOI up directly. Tool names and
