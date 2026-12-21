@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
-_NOT_EMPTY = "The search failed; this is not an empty result."
+NOT_EMPTY = "The search failed; this is not an empty result."
 
 
 class PaperSearchError(RuntimeError):
@@ -41,18 +41,18 @@ def describe_failure(exc: BaseException | None) -> str | None:
     carry the contact e-mail address.
     """
     if isinstance(exc, UpstreamError):
-        return f"{exc} {_NOT_EMPTY}"
+        return f"{exc} {NOT_EMPTY}"
     if isinstance(exc, PaperSearchError):
         return str(exc)
     if isinstance(exc, httpx.HTTPStatusError):
         r = exc.response
         status = f"HTTP {r.status_code} {r.reason_phrase}".rstrip()
         hint = " Rate limit reached, retry later." if r.status_code == 429 else ""
-        return f"{_host(exc)} answered {status}.{hint} {_NOT_EMPTY}"
+        return f"{_host(exc)} answered {status}.{hint} {NOT_EMPTY}"
     if isinstance(exc, httpx.TimeoutException):
-        return f"{_host(exc)} did not answer in time ({type(exc).__name__}). {_NOT_EMPTY}"
+        return f"{_host(exc)} did not answer in time ({type(exc).__name__}). {NOT_EMPTY}"
     if isinstance(exc, httpx.HTTPError):
-        return f"Request to {_host(exc)} failed ({type(exc).__name__}). {_NOT_EMPTY}"
+        return f"Request to {_host(exc)} failed ({type(exc).__name__}). {NOT_EMPTY}"
     if isinstance(exc, (ET.ParseError, json.JSONDecodeError)):
-        return f"The service sent an answer that could not be read ({type(exc).__name__}: {exc}). {_NOT_EMPTY}"
+        return f"The service sent an answer that could not be read ({type(exc).__name__}: {exc}). {NOT_EMPTY}"
     return None

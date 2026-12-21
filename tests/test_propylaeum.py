@@ -19,12 +19,20 @@ from dao_paper_search_mcp.adapters.propylaeum import (
     _extract_eprints_id,
     _extract_year,
     _parse_language,
-    _parse_page,
     _query_tokens,
     _record_matches,
+    _record_to_paper,
     search_propylaeum_impl,
 )
 from dao_paper_search_mcp.models import DAOPaper
+from dao_paper_search_mcp.utils.oai import is_deleted, read_page
+
+
+def _parse_page(xml: str, tokens: list[str]) -> tuple[list[DAOPaper], str | None]:
+    page = read_page(xml, "test")
+    papers = [_record_to_paper(record, tokens) for record in page.records if not is_deleted(record)]
+    return [p for p in papers if p is not None], page.token
+
 
 # ---------------------------------------------------------------------------
 # OAI-PMH fixtures — shape-faithful EPrints 3.4 Dublin Core records
@@ -377,13 +385,6 @@ async def test_search_propylaeum_impl_happy_path() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_search_propylaeum_impl_empty() -> None:
-    respx.get(PROPYLAEUM_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
-    assert await search_propylaeum_impl("xyzzy") == []
-
-
-@pytest.mark.asyncio
-@respx.mock
 async def test_search_propylaeum_impl_http_error_propagates() -> None:
     respx.get(PROPYLAEUM_OAI).mock(return_value=httpx.Response(503))
     with pytest.raises(httpx.HTTPStatusError):
@@ -410,36 +411,9 @@ async def test_search_propylaeum_impl_paginates() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_search_propylaeum_impl_stops_at_max_results() -> None:
-    call_count = {"n": 0}
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        call_count["n"] += 1
-        return httpx.Response(200, text=PAGE_ONE)
-
-    respx.get(PROPYLAEUM_OAI).mock(side_effect=respond)
-    results = await search_propylaeum_impl("levant bronze age", max_results=1)
-    assert len(results) == 1
-    assert call_count["n"] == 1
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_search_propylaeum_impl_year_params_forwarded() -> None:
-    route = respx.get(PROPYLAEUM_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
-    await search_propylaeum_impl("anything", max_results=5, year_from=2010, year_to=2020)
-    assert route.called
-    sent_url = str(route.calls.last.request.url)
-    assert "from=2010-01-01" in sent_url
-    # ``until`` would drop old papers whose record was changed later.
-    assert "until" not in sent_url
-
-
-@pytest.mark.asyncio
-@respx.mock
 async def test_search_propylaeum_impl_no_set_filter() -> None:
     """PropylaeumDOK is queried without a set filter (no set= param)."""
-    route = respx.get(PROPYLAEUM_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
+    route = respx.get(PROPYLAEUM_OAI).mock(return_value=httpx.Response(200, text=SAMPLE_LISTRECORDS))
     await search_propylaeum_impl("bronze age")
     assert route.called
     sent_url = str(route.calls.last.request.url)

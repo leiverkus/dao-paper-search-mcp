@@ -27,14 +27,11 @@ metadata format. Records carry:
 No set filter is applied by default: the whole repository is specialized
 enough to be searched as a whole.
 
-Pagination uses OAI resumption tokens (100 records/page, about 2 s each).
-Searches stop after three pages, or after 40 seconds when a year is given.
-The list has about 7000 records in order of upload (December 2026), so a
-search without a year sees only the oldest uploads. ``utils/oai.py`` explains
-how years are handled. The website's own search is closed to automated clients.
-
-Client-side AND-of-tokens keyword filtering across title + abstract +
-subjects + authors is applied before allocating DAOPaper objects.
+The server has no keyword search, and the website's own search is closed to
+automated clients. All records (about 7000 in December 2026, 2 to 3 minutes to
+read) are therefore kept in a local index, see ``utils/oai_index.py``, and
+filtered there: every word of the query must occur in title, abstract,
+subjects or authors.
 """
 
 from __future__ import annotations
@@ -43,24 +40,19 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 
-import httpx
 from mcp.server.mcpserver import MCPServer
 
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
-from ..utils.oai import harvest, raise_for_oai_error
+from ..utils.oai_index import OaiList, search_index
 
 log = logging.getLogger(__name__)
 
 PROPYLAEUM_OAI = "https://archiv.ub.uni-heidelberg.de/propylaeumdok/cgi/oai2"
-HTTP_TIMEOUT = 30.0
 
 _USER_AGENT = f"dao-paper-search-mcp/0.1 (+https://github.com/leiverkus/dao-paper-search-mcp; mailto:{CONTACT_EMAIL})"
-
-_MAX_PAGES = 3
-_BUDGET_SECONDS = 40.0
 
 _NS = {
     "oai": "http://www.openarchives.org/OAI/2.0/",
@@ -333,29 +325,11 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     )
 
 
-def _parse_page(
-    xml_text: str,
-    tokens: list[str],
-) -> tuple[list[DAOPaper], str | None]:
-    """Parse one OAI-PMH response page; return (matches, resumption_token)."""
-    root = ET.fromstring(xml_text)
-    raise_for_oai_error(root, "PropylaeumDOK OAI-PMH")
-    matches: list[DAOPaper] = []
-    list_records = root.find("oai:ListRecords", _NS)
-    if list_records is None:
-        return matches, None
-    for record in list_records.findall("oai:record", _NS):
-        header = record.find("oai:header", _NS)
-        if header is not None and header.get("status") == "deleted":
-            continue
-        paper = _record_to_paper(record, tokens)
-        if paper is not None:
-            matches.append(paper)
-    token_el = list_records.find("oai:resumptionToken", _NS)
-    token = None
-    if token_el is not None and token_el.text and token_el.text.strip():
-        token = token_el.text.strip()
-    return matches, token
+_LIST = OaiList(
+    service="PropylaeumDOK OAI-PMH",
+    url=PROPYLAEUM_OAI,
+    headers={"User-Agent": _USER_AGENT, "Accept": "application/xml"},
+)
 
 
 async def search_propylaeum_impl(
@@ -363,41 +337,17 @@ async def search_propylaeum_impl(
     max_results: int = 10,
     year_from: int | None = None,
     year_to: int | None = None,
-    *,
-    client: httpx.AsyncClient | None = None,
 ) -> list[DAOPaper]:
-    """Search PropylaeumDOK via OAI-PMH. Injectable ``client`` for tests."""
+    """Search the local index of PropylaeumDOK."""
     tokens = _query_tokens(query)
-    log.info(
-        "propylaeum.search query=%r tokens=%s years=%s-%s",
-        query,
-        tokens,
-        year_from,
-        year_to,
+    log.info("propylaeum.search query=%r tokens=%s years=%s-%s", query, tokens, year_from, year_to)
+    return await search_index(
+        [_LIST],
+        lambda record, _: _record_to_paper(record, tokens),
+        max_results=max_results,
+        year_from=year_from,
+        year_to=year_to,
     )
-
-    headers = {"User-Agent": _USER_AGENT, "Accept": "application/xml"}
-
-    async def _run(c: httpx.AsyncClient) -> list[DAOPaper]:
-        return await harvest(
-            c,
-            PROPYLAEUM_OAI,
-            lambda xml: _parse_page(xml, tokens),
-            service="PropylaeumDOK OAI-PMH",
-            headers=headers,
-            timeout=HTTP_TIMEOUT,
-            set_spec=None,
-            max_results=max_results,
-            year_from=year_from,
-            year_to=year_to,
-            max_pages=_MAX_PAGES,
-            budget_seconds=_BUDGET_SECONDS,
-        )
-
-    if client is not None:
-        return await _run(client)
-    async with httpx.AsyncClient() as c:
-        return await _run(c)
 
 
 def register(mcp: MCPServer) -> None:
@@ -417,20 +367,16 @@ def register(mcp: MCPServer) -> None:
         Near East. Multilingual: German, English, Italian, French, Latin.
         Records carry DOIs (prefix ``10.11588/propylaeumdok``) when registered.
 
-        Backend: OAI-PMH (EPrints 3.4). No set filter is applied — the
-        repository is specialized enough for whole-archive keyword matching.
-        Client-side AND-of-tokens filtering covers title + abstract +
-        subjects + authors.
+        Searches the metadata of the whole repository (title, abstract,
+        subjects, authors; no full texts) in a local index, newest
+        publications first. An empty list means that no record matches. If
+        there are more matches than ``max_results``, the older ones are left
+        out, and ``verification_note`` gives the number of all matches.
 
-        **Results can be incomplete.** The server offers neither keyword nor
-        year search, so records are read in sequence and filtered here.
-        Without a year only the first 300 of about 7000 records are read, the
-        oldest uploads. With a year, reading goes on for up to 40 seconds:
-        that covers everything for ``year_from`` 2024 or later, but only about
-        the first 2000 records for earlier years, because nearly all records
-        were last changed in 2023. Hardly any of those 2000 appeared after
-        2012, so works from 2013 to 2023 are mostly out of reach. If nothing
-        matched by then, the tool reports an error instead of an empty list.
+        **The first search takes longer.** The index is built once, in 2 to 3
+        minutes. Until then the tool reports an error that says how far it is
+        and when to repeat the search. The index is updated once a day. If
+        that fails, ``verification_note`` gives the date of the index used.
 
         Citation rendering (Schema v2): each returned ``DAOPaper`` carries an
         ``inline_citation`` block. Copy ``inline_citation.markdown`` verbatim
