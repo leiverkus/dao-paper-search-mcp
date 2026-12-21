@@ -168,8 +168,9 @@ async def test_no_records_match_is_an_empty_result() -> None:
 
 @respx.mock
 async def test_list_that_ends_early_is_not_complete() -> None:
-    respx.get(OPENEDITION_OAI).respond(200, text=_page(1980, 2024, total=50))
+    years = [1980] * 98 + [2024]
+    respx.get(OPENEDITION_OAI).respond(200, text=_page(*years, total=100))
     papers = await search_openedition_impl("levant", year_from=2024)
-    assert "only 2 of 50 records were searched" in (papers[0].verification_note or "")
-    with pytest.raises(IncompleteSearchError, match="only 2 of 50 records"):
+    assert "only 99 of 100 records were searched" in (papers[0].verification_note or "")
+    with pytest.raises(IncompleteSearchError, match="only 99 of 100 records"):
         await search_openedition_impl("xyzzy")

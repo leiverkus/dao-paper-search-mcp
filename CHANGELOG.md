@@ -44,13 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not have.
 - **A maintenance page sent with HTTP 200 passed for an empty result or the end of the
   list** in `search_openedition`, `search_propylaeum`, `search_iaa` and `search_arxiv`. It is
-  now an error. So is a list that ends before all announced records were sent.
+  now an error. If a server sends fewer records than it announced, that is an error or is
+  said in `verification_note`.
 - The 40 seconds for reading part of an OpenEdition set are now a limit. A request that was
   already running could exceed them by up to 30 seconds.
 - **DOIs with characters such as `#`, `?` or `<` gave broken links**, in citations and in
   `landing_page_url`. They are now percent-encoded there. In the other direction, a DOI taken
   from a URL is decoded, and the URL's query and fragment are left out, so that
-  `search_crossref` finds `https://doi.org/10.…/…%23…?utm_source=…`.
+  `search_crossref` finds `https://doi.org/10.…/…%23…?utm_source=…`. `search_zenon` no
+  longer cuts off a closing bracket that belongs to the DOI.
 
 ## [1.2.1] - 2026-12-21
 

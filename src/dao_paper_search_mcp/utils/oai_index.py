@@ -50,7 +50,6 @@ from .oai import (
     IncompleteSearchError,
     Page,
     ResumptionTokenError,
-    cut_short,
     in_years,
     is_deleted,
     list_records_params,
@@ -69,7 +68,7 @@ RETRY_SECONDS = 600.0  # after a failed update
 _LEASE_SECONDS = 90.0  # renewed with every page
 _LEASE_POLL_SECONDS = 1.0
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _SCHEMA = """
 CREATE TABLE lists (
     key TEXT PRIMARY KEY,
@@ -77,7 +76,8 @@ CREATE TABLE lists (
     generation INTEGER,             -- of the records in use, NULL until the first harvest is complete
     harvested_at REAL DEFAULT 0,    -- start of the last complete harvest
     refreshed_at REAL DEFAULT 0,    -- start of the last complete harvest or update
-    changed_since TEXT,             -- "from" of the next update
+    changed_since TEXT,             -- "from" of the next update, NULL if that has to read the whole list
+    missing INTEGER DEFAULT 0,      -- records that were announced, but not sent
     extra TEXT,
     failed_at REAL DEFAULT 0,
     failure TEXT,
@@ -114,7 +114,7 @@ class OaiList:
     set_spec: str | None = None
     timeout: float = 30.0
     reports_deletions: bool = True
-    max_records: int | None = None
+    max_records: int | None = None  # that may be read at once, by the first harvest or an update
     # Data the parser needs besides the records, fetched with each update.
     # Must be JSON-serialisable.
     fetch_extra: Callable[[httpx.AsyncClient], Awaitable[Any]] | None = None
@@ -251,6 +251,11 @@ def _raise_if_too_long(lst: OaiList, size: int) -> None:
         raise ListTooLongError(f"{lst.service}: {lst.set_spec} has {size} or more records, too many to index.")
 
 
+def _has_records(lst: OaiList) -> bool:
+    with _transaction() as db:
+        return db.execute("SELECT 1 FROM records WHERE key = ? LIMIT 1", (lst.key,)).fetchone() is not None
+
+
 async def _check_empty(client: httpx.AsyncClient, lst: OaiList) -> None:
     """Accept a list without records only if it is a set that exists.
 
@@ -258,7 +263,7 @@ async def _check_empty(client: httpx.AsyncClient, lst: OaiList) -> None:
     catalogue without records, or a set that had some before, is a fault of
     the server.
     """
-    if lst.set_spec is None or _state(lst)["generation"] is not None:
+    if lst.set_spec is None or _has_records(lst):
         raise UpstreamError(f"{lst.service} has no records.")
     if not await set_exists(
         client, lst.url, lst.set_spec, service=lst.service, headers=lst.headers, timeout=lst.timeout
@@ -312,7 +317,10 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
             break
 
     try:
-        if cut_short(read, total):
+        # A few records may vanish while the list is being read. The searches then say
+        # so, and the next update reads the list again. More means that it was cut off.
+        missing = max((total or 0) - read, 0)
+        if missing > 0.01 * (total or 0):
             raise UpstreamError(f"{lst.service} ended the list after {read} of {total} records.")
         if not read:
             await _check_empty(client, lst)
@@ -323,8 +331,9 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
         _renew_lease(db, lst, owner)
         db.execute(
             "UPDATE lists SET generation = ?, harvested_at = started_at, refreshed_at = started_at, "
-            "changed_since = CASE WHEN read > 0 THEN next_changed_since END, extra = ?, read = 0, total = NULL, failed_at = 0 WHERE key = ?",
-            (generation, extra, lst.key),
+            "changed_since = CASE WHEN read > 0 AND ? = 0 THEN next_changed_since END, missing = ?, "
+            "extra = ?, read = 0, total = NULL, failed_at = 0 WHERE key = ?",
+            (generation, missing, missing, extra, lst.key),
         )
         db.execute("DELETE FROM records WHERE key = ? AND generation <> ?", (lst.key, generation))
     log.info("%s: harvest complete, %d records", lst.key, read)
@@ -333,7 +342,8 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
 async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) -> None:
     """Fetch what has changed since the last time. Can be repeated if cut short.
 
-    A list that was empty so far has no ``changed_since`` and is read from the start.
+    The list may grow beyond ``max_records`` this way: that limits the time a
+    harvest takes, and a complete index is better than a partial search.
     """
     started_at = time.time()
     state = _state(lst)
@@ -344,7 +354,8 @@ async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) ->
     while True:
         read += len(page.records)
         total = total or page.total
-        if not page.token and cut_short(read, total):
+        _raise_if_too_long(lst, max(read, page.total or 0))
+        if not page.token and read < (total or 0):
             raise UpstreamError(f"{lst.service} ended the list of changes after {read} of {total} records.")
         with _transaction() as db:
             _renew_lease(db, lst, owner)
@@ -352,7 +363,7 @@ async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) ->
             if not page.token:
                 db.execute(
                     "UPDATE lists SET refreshed_at = ?, changed_since = ?, extra = ?, failed_at = 0 WHERE key = ?",
-                    (started_at, changed_since if read else state["changed_since"], extra, lst.key),
+                    (started_at, changed_since, extra, lst.key),
                 )
                 return
         page = await _get_page(client, lst, page.token, None)
@@ -404,15 +415,23 @@ class _Jobs:
     async def _work(self, client: httpx.AsyncClient, lst: OaiList, owner: str, again: bool) -> None:
         # Another process may have done the work while this one waited for the lease.
         state = _state(lst)
-        if state["generation"] is None or (again and _full_harvest_due(lst, state)):
-            self.started[lst.key] = (time.monotonic(), state["read"])
-            await _harvest_all(client, lst, owner)
-            state = _state(lst)
-        if _update_due(state):
-            try:
+        first = state["generation"] is None
+        try:
+            if (
+                first
+                or (again and _full_harvest_due(lst, state))
+                or (state["changed_since"] is None and _update_due(state))
+            ):
+                self.started[lst.key] = (time.monotonic(), state["read"])
+                await _harvest_all(client, lst, owner)
+                state = _state(lst)
+            if _update_due(state):
                 await _apply_changes(client, lst, owner)
-            except (httpx.HTTPError, PaperSearchError, ET.ParseError) as exc:
-                _note_failure(lst, exc)
+        except (httpx.HTTPError, PaperSearchError, ET.ParseError) as exc:
+            # A set that was empty and is now too long is read in part, like any other long set.
+            if first or (isinstance(exc, ListTooLongError) and not _has_records(lst)):
+                raise
+            _note_failure(lst, exc)
 
 
 _jobs_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Jobs] = weakref.WeakKeyDictionary()
@@ -471,7 +490,7 @@ def _progress(lists: Sequence[OaiList], states: list[sqlite3.Row]) -> str:
 
 
 async def _bring_up_to_date(lists: Sequence[OaiList], wait_seconds: float) -> str | None:
-    """Harvest or update what is needed. Returns a note if the index is out of date."""
+    """Harvest or update what is needed. Returns a note if the index is incomplete or out of date."""
     jobs = _jobs()
     states = [_state(lst) for lst in lists]
     updated = [lst for lst, s in zip(lists, states, strict=True) if s["generation"] is None or _update_due(s)]
@@ -489,13 +508,17 @@ async def _bring_up_to_date(lists: Sequence[OaiList], wait_seconds: float) -> st
         if lst in updated and _full_harvest_due(lst, state) and not _outdated(state):
             jobs.start(lst, again=True)
 
+    notes = []
+    if missing := sum(s["missing"] for s in states):
+        notes.append(f"{lists[0].service}: the server did not send {missing} of the records it announced.")
     outdated = [s for s in states if _outdated(s)]
     if not outdated:
-        return None
+        return " ".join(notes) or None
     oldest = min(outdated, key=lambda s: s["refreshed_at"])
     day = datetime.fromtimestamp(oldest["refreshed_at"]).strftime("%Y-%m-%d")
     reason = f"could not be updated: {oldest['failure']}" if _failed_recently(oldest) else "is still being updated."
-    return f"{lists[0].service}: from the local index of {day}, which {reason} Later changes are missing."
+    notes.append(f"{lists[0].service}: from the local index of {day}, which {reason} Later changes are missing.")
+    return " ".join(notes)
 
 
 async def search_index(

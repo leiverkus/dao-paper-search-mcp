@@ -200,6 +200,31 @@ async def test_list_that_ends_early_is_an_error(server) -> None:
     assert len(await search_propylaeum_impl("rom")) == 5
 
 
+async def test_list_that_lost_a_few_records_says_so(server, oai_cache_dir) -> None:
+    for number in range(6, 100):
+        server.put(number, 2016)
+    server.announce = 1  # 99 of 100
+    for _ in range(2):
+        papers = await search_propylaeum_impl("rom", max_results=200)
+        assert len(papers) == 99
+        assert "did not send 1 of the records it announced" in (papers[0].verification_note or "")
+    with pytest.raises(IncompleteSearchError, match="did not send 1 .* not an empty result"):
+        await search_propylaeum_impl("xyzzy")
+
+    # The next update reads the whole list again. If that fails, both are said.
+    server.fail_after = len(server.requests)
+    _age(oai_cache_dir, _DAY + 60)
+    note = (await search_propylaeum_impl("rom"))[0].verification_note or ""
+    assert "did not send 1" in note and "HTTP 503" in note
+
+    server.fail_after = None
+    server.announce = 0
+    server.put(100, 2016, day="2020-01-01")  # the lost one, not changed lately
+    _age(oai_cache_dir, 660)
+    papers = await search_propylaeum_impl("rom", max_results=200)
+    assert (len(papers), papers[0].verification_note) == (100, None)
+
+
 async def test_catalogue_without_records_is_an_error(server) -> None:
     server.records.clear()
     with pytest.raises(UpstreamError, match="has no records"):
@@ -312,6 +337,21 @@ async def test_update_that_ends_early_is_not_complete(server, oai_cache_dir) -> 
     _age(oai_cache_dir, 660)
     papers = await search_propylaeum_impl("rom")
     assert (papers[0].year, papers[0].verification_note) == (2021, None)
+
+
+async def test_update_that_lacks_one_record_of_many_is_not_complete(server, oai_cache_dir) -> None:
+    await search_propylaeum_impl("rom")
+    for number in range(6, 105):
+        server.put(number, 2020, day="2026-06-10")
+    server.announce = 1  # 99 of 100
+    _age(oai_cache_dir, 3 * _DAY)
+    papers = await search_propylaeum_impl("rom")
+    assert "ended the list of changes after 99 of 100 records" in (papers[0].verification_note or "")
+
+    server.put(105, 2021, day="2026-06-10")
+    server.announce = 0
+    _age(oai_cache_dir, 660)
+    assert (await search_propylaeum_impl("rom"))[0].year == 2021
 
 
 async def test_maintenance_page_is_not_an_update_without_changes(server, oai_cache_dir) -> None:
@@ -469,6 +509,44 @@ async def test_openedition_limit_holds_without_an_announced_size(openedition, mo
     openedition.requests.clear()
     await search_openedition_impl("rom", max_results=2, collection="books:pur")
     assert len(openedition.requests) == 1
+
+
+async def test_openedition_journal_may_grow_beyond_the_limit(openedition, monkeypatch, oai_cache_dir) -> None:
+    """The limit is for the time a harvest takes. The index stays complete."""
+    monkeypatch.setattr("dao_paper_search_mcp.adapters.openedition._MAX_INDEXED", 5)
+    await search_openedition_impl("rom", collection="journals:syria")
+    openedition.put(6, 2020, day="2026-06-10")
+    _age(oai_cache_dir, _DAY + 60)
+    papers = await search_openedition_impl("rom", collection="journals:syria")
+    assert (len(papers), papers[0].verification_note) == (6, None)
+
+
+@pytest.mark.parametrize("announce_from", [0, 99])
+async def test_openedition_update_beyond_the_limit_is_given_up(
+    openedition, monkeypatch, oai_cache_dir, announce_from
+) -> None:
+    monkeypatch.setattr("dao_paper_search_mcp.adapters.openedition._MAX_INDEXED", 5)
+    await search_openedition_impl("rom", collection="journals:syria")
+    openedition.announce_from = announce_from
+    for number in range(6, 30):
+        openedition.put(number, 2020, day="2026-06-10")
+    openedition.requests.clear()
+    _age(oai_cache_dir, _DAY + 60)
+    papers = await search_openedition_impl("rom", collection="journals:syria")
+    assert "could not be updated" in (papers[0].verification_note or "")
+    assert "too many to index" in (papers[0].verification_note or "")
+    assert len(openedition.requests) <= 3
+
+
+async def test_openedition_journal_that_was_empty_and_is_too_long(openedition, monkeypatch, oai_cache_dir) -> None:
+    records = dict(openedition.records)
+    openedition.records.clear()
+    assert await search_openedition_impl("rom", collection="journals:syria") == []
+    openedition.records.update(records)
+    monkeypatch.setattr("dao_paper_search_mcp.adapters.openedition._MAX_INDEXED", 4)
+    _age(oai_cache_dir, _DAY + 60)
+    papers = await search_openedition_impl("rom", max_results=2, collection="journals:syria")
+    assert "only 2 of 5 records were searched" in (papers[0].verification_note or "")
 
 
 async def test_openedition_empty_journal_is_indexed(openedition, oai_cache_dir) -> None:

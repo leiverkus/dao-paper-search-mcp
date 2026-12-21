@@ -129,3 +129,21 @@ async def test_crossref_lookup_encodes_the_doi_once(query: str) -> None:
     route = respx.route(host="api.crossref.org").respond(404)
     assert await crossref.search_crossref_impl(query) == []
     assert route.calls.last.request.url.raw_path == b"/works/10.1000/ab%23c"
+
+
+@pytest.mark.parametrize(
+    ("text", "doi"),
+    [
+        ("https://doi.org/10.1234/record(test)", "10.1234/record(test)"),
+        ("https://doi.org/10.1234/record%28test%29", "10.1234/record(test)"),
+        ("10.1234/record(test)", "10.1234/record(test)"),
+        ("https://doi.org/10.1002/(sici)1097<1::aid>3.0;2-#", "10.1002/(sici)1097<1::aid>3.0;2-#"),
+        ("https://example.org/doi/10.1234/record(test)?tab=1", "10.1234/record(test)"),
+        ("Online (doi 10.1234/record(test)).", "10.1234/record(test)"),
+        ("see 10.1234/record, and others", "10.1234/record"),
+        ("https://example.org/record", None),
+    ],
+)
+def test_zenon_keeps_the_whole_doi(text: str, doi: str | None) -> None:
+    assert zenon._extract_doi({"DOI": text}) == doi
+    assert zenon._extract_doi({"urls": [{"url": text}]}) == doi

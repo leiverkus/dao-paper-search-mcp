@@ -145,13 +145,21 @@ def _build_open_access_url(record: Mapping[str, Any]) -> str | None:
 
 
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
+_WHOLE_DOI_RE = re.compile(r"10\.\d{4,9}/\S+")
 
 
 def _find_doi(text: str) -> str | None:
+    """Read a DOI or resolver URL as it is; otherwise look for a DOI in the text."""
+    whole = normalize_doi(text)
+    if whole and _WHOLE_DOI_RE.fullmatch(whole):
+        return whole
     m = _DOI_RE.search(text)
     if not m:
         return None
-    doi = m.group(0).rstrip(".,;)")
+    doi = m.group(0)
+    # Punctuation of the surrounding text; a bracket opened within the DOI belongs to it.
+    while doi.endswith((".", ",", ";")) or (doi.endswith(")") and doi.count(")") > doi.count("(")):
+        doi = doi[:-1]
     return normalize_doi(f"https://doi.org/{doi}" if text.lower().startswith("http") else doi)
 
 

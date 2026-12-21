@@ -65,14 +65,6 @@ class Page:
     response_date: str | None
 
 
-def cut_short(read: int, total: int | None) -> bool:
-    """Whether a list ended before all announced records had been sent.
-
-    It may lose a few records while it is being read. More than that means it was cut off.
-    """
-    return total is not None and read < 0.99 * total
-
-
 def is_deleted(record: ET.Element) -> bool:
     header = record.find("oai:header", _NS)
     return header is not None and header.get("status") == "deleted"
@@ -195,7 +187,7 @@ async def harvest(
             if paper is not None and in_years(paper.year, year_from, year_to):
                 matches.append(paper)
         log.info("%s page=%d matches=%d token=%s", service, pages, len(matches), bool(page.token))
-        if not page.token and not cut_short(read, total):
+        if not page.token and read >= (total or 0):
             found = matches[:max_results]
             if len(found) < len(matches):
                 for paper in found:
