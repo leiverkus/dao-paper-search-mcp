@@ -17,6 +17,7 @@ import respx
 
 from dao_paper_search_mcp.adapters.iaa import (
     IAA_OAI,
+    IAA_VOLUMES,
     _classify_identifiers,
     _detect_language,
     _extract_year,
@@ -27,6 +28,7 @@ from dao_paper_search_mcp.adapters.iaa import (
     _resolve_set_spec,
     search_iaa_impl,
 )
+from dao_paper_search_mcp.errors import UpstreamError
 from dao_paper_search_mcp.models import DAOPaper
 
 # A realistic OAI-PMH response: one English Atiqot article plus one
@@ -49,7 +51,7 @@ SAMPLE_LISTRECORDS = """<?xml version="1.0" encoding="UTF-8"?>
           <dc:creator>Cohen, Rudolph</dc:creator>
           <dc:creator>Yisrael, Yigal</dc:creator>
           <dc:description>We reassess radiocarbon dates from En Haseva and Atar Haroa.</dc:description>
-          <dc:date>2024-11-26T10:12:05Z</dc:date>
+          <dc:date>2025-01-21T10:12:05Z</dc:date>
           <dc:type>text</dc:type>
           <dc:identifier>https://publications.iaa.org.il/atiqot/vol116/iss1/3</dc:identifier>
           <dc:identifier>info:doi/10.70967/2948-040x.1124</dc:identifier>
@@ -84,6 +86,20 @@ SAMPLE_LISTRECORDS = """<?xml version="1.0" encoding="UTF-8"?>
   </ListRecords>
 </OAI-PMH>
 """
+
+# Markup of /atiqot/all_issues.html, reduced to the links (probed 2026-12-21).
+# ``dc:date`` above is the day of upload; the year of volume 116 is only here.
+ATIQOT_VOLUMES = """<h2><a href="https://publications.iaa.org.il/atiqot/vol116/iss1/">Volume 116 (2024)</a></h2>
+<h2><a href="https://publications.iaa.org.il/atiqot/vol45/iss1/">Volume 45 (2004)</a></h2>
+<h2><a href="https://publications.iaa.org.il/atiqot/vol1/iss1/">Volume 1 (1955)</a></h2>"""
+CORNERSTONE_VOLUMES = '<h2><a href="https://publications.iaa.org.il/cornerstone/vol9/iss1/">Volume 9 (2022)</a></h2>'
+VOLUME_YEARS = {("atiqot", "116"): 2024, ("atiqot", "45"): 2004, ("atiqot", "1"): 1955}
+
+
+def _mock_volume_lists() -> None:
+    respx.get(IAA_VOLUMES.format(series="atiqot")).mock(return_value=httpx.Response(200, text=ATIQOT_VOLUMES))
+    respx.get(IAA_VOLUMES.format(series="cornerstone")).mock(return_value=httpx.Response(200, text=CORNERSTONE_VOLUMES))
+
 
 # Empty result list — legitimate "no hits" response.
 EMPTY_LISTRECORDS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -227,7 +243,7 @@ def test_resolve_set_spec_all_keyword_means_no_filter() -> None:
 
 def test_parse_page_extracts_matching_records() -> None:
     tokens = _query_tokens("negev iron age")
-    matches, token = _parse_page(SAMPLE_LISTRECORDS, tokens)
+    matches, token = _parse_page(SAMPLE_LISTRECORDS, tokens, VOLUME_YEARS)
     assert len(matches) == 1
     p = matches[0]
     assert isinstance(p, DAOPaper)
@@ -250,7 +266,7 @@ def test_parse_page_extracts_matching_records() -> None:
 
 def test_parse_page_hebrew_record_detection() -> None:
     """Empty token list matches everything; verify Hebrew detection."""
-    matches, _ = _parse_page(SAMPLE_LISTRECORDS, [])
+    matches, _ = _parse_page(SAMPLE_LISTRECORDS, [], VOLUME_YEARS)
     assert len(matches) == 2
     hebrew = matches[1]
     assert hebrew.language == "he"
@@ -260,20 +276,20 @@ def test_parse_page_hebrew_record_detection() -> None:
 
 def test_parse_page_keyword_filter_excludes_non_matches() -> None:
     """Tokens that match neither record drop everything."""
-    matches, _ = _parse_page(SAMPLE_LISTRECORDS, _query_tokens("byzantine pottery"))
+    matches, _ = _parse_page(SAMPLE_LISTRECORDS, _query_tokens("byzantine pottery"), VOLUME_YEARS)
     assert matches == []
 
 
 def test_parse_page_empty_listrecords() -> None:
-    matches, token = _parse_page(EMPTY_LISTRECORDS, [])
+    matches, token = _parse_page(EMPTY_LISTRECORDS, [], VOLUME_YEARS)
     assert matches == []
     assert token is None
 
 
 def test_parse_page_resumption_token_surfaced() -> None:
-    _, token = _parse_page(PAGE_ONE, [])
+    _, token = _parse_page(PAGE_ONE, [], VOLUME_YEARS)
     assert token == "page-2-token"
-    _, no_token = _parse_page(PAGE_TWO, [])
+    _, no_token = _parse_page(PAGE_TWO, [], VOLUME_YEARS)
     assert no_token is None
 
 
@@ -291,13 +307,14 @@ def test_parse_page_skips_deleted_records() -> None:
   </ListRecords>
 </OAI-PMH>
 """
-    matches, _ = _parse_page(xml, [])
+    matches, _ = _parse_page(xml, [], VOLUME_YEARS)
     assert matches == []
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_search_iaa_impl_happy_path() -> None:
+    _mock_volume_lists()
     respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=SAMPLE_LISTRECORDS))
     results = await search_iaa_impl("Negev Iron Age", max_results=5)
     assert len(results) == 1
@@ -311,6 +328,7 @@ async def test_search_iaa_impl_happy_path() -> None:
 @pytest.mark.asyncio
 @respx.mock
 async def test_search_iaa_impl_empty() -> None:
+    _mock_volume_lists()
     respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
     assert await search_iaa_impl("xyzzy") == []
 
@@ -318,6 +336,7 @@ async def test_search_iaa_impl_empty() -> None:
 @pytest.mark.asyncio
 @respx.mock
 async def test_search_iaa_impl_http_error_propagates() -> None:
+    _mock_volume_lists()
     respx.get(IAA_OAI).mock(return_value=httpx.Response(503))
     with pytest.raises(httpx.HTTPStatusError):
         await search_iaa_impl("anything")
@@ -328,6 +347,7 @@ async def test_search_iaa_impl_http_error_propagates() -> None:
 async def test_search_iaa_impl_paginates_via_resumption_token() -> None:
     """Two-page response: adapter must follow the token to find the
     second record after the first page returns one match."""
+    _mock_volume_lists()
     call_count = {"n": 0}
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -350,6 +370,7 @@ async def test_search_iaa_impl_paginates_via_resumption_token() -> None:
 @respx.mock
 async def test_search_iaa_impl_stops_when_max_results_reached() -> None:
     """Even with a resumption token, stop paginating once we have enough."""
+    _mock_volume_lists()
     call_count = {"n": 0}
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -369,6 +390,7 @@ async def test_search_iaa_impl_defaults_to_atiqot_set() -> None:
     """v0.6.1: ensure the URL sent to OAI carries ``set=publication:atiqot``
     when the caller doesn't specify a collection — the no-set path is
     too slow for MCP timeouts."""
+    _mock_volume_lists()
     route = respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
     await search_iaa_impl("anything", max_results=5)
     assert route.called
@@ -381,6 +403,7 @@ async def test_search_iaa_impl_defaults_to_atiqot_set() -> None:
 async def test_search_iaa_impl_all_keyword_drops_set_filter() -> None:
     """v0.6.1: collection="all" opts in to the slow whole-archive scan
     by omitting the ``set=`` parameter entirely."""
+    _mock_volume_lists()
     route = respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
     await search_iaa_impl("anything", max_results=5, collection="all")
     assert route.called
@@ -391,6 +414,7 @@ async def test_search_iaa_impl_all_keyword_drops_set_filter() -> None:
 @pytest.mark.asyncio
 @respx.mock
 async def test_search_iaa_impl_forwards_collection_and_year() -> None:
+    _mock_volume_lists()
     route = respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
     await search_iaa_impl(
         "carbon dating",
@@ -405,4 +429,41 @@ async def test_search_iaa_impl_forwards_collection_and_year() -> None:
     assert "metadataPrefix=oai_dc" in sent_url
     assert "set=publication%3Aatiqot" in sent_url or "set=publication:atiqot" in sent_url
     assert "from=2005-01-01" in sent_url
-    assert "until=2010-12-31" in sent_url
+    # ``until`` would drop old papers whose record was changed later.
+    assert "until" not in sent_url
+
+
+@respx.mock
+async def test_year_comes_from_the_volume_list_and_is_filtered() -> None:
+    _mock_volume_lists()
+    respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=SAMPLE_LISTRECORDS))
+    assert [p.year for p in await search_iaa_impl("fortresses", year_from=2024, year_to=2024)] == [2024]
+    # 2025 is the upload year.
+    assert await search_iaa_impl("fortresses", year_from=2025) == []
+
+
+def test_volume_missing_from_the_list_has_no_year() -> None:
+    matches, _ = _parse_page(SAMPLE_LISTRECORDS, _query_tokens("fortresses"), {})
+    assert [p.year for p in matches] == [None]
+
+
+@respx.mock
+async def test_volume_lists_are_read_only_where_needed() -> None:
+    atiqot = respx.get(IAA_VOLUMES.format(series="atiqot")).mock(return_value=httpx.Response(200, text=ATIQOT_VOLUMES))
+    cornerstone = respx.get(IAA_VOLUMES.format(series="cornerstone")).mock(
+        return_value=httpx.Response(200, text=CORNERSTONE_VOLUMES)
+    )
+    respx.get(IAA_OAI).mock(return_value=httpx.Response(200, text=EMPTY_LISTRECORDS))
+    await search_iaa_impl("x", collection="ha-hebrew")
+    assert (atiqot.call_count, cornerstone.call_count) == (0, 0)
+    await search_iaa_impl("x")
+    assert (atiqot.call_count, cornerstone.call_count) == (1, 0)
+    await search_iaa_impl("x", collection="all")
+    assert (atiqot.call_count, cornerstone.call_count) == (2, 1)
+
+
+@respx.mock
+async def test_unreadable_volume_list_is_an_error() -> None:
+    respx.get(IAA_VOLUMES.format(series="atiqot")).mock(return_value=httpx.Response(200, text="<html></html>"))
+    with pytest.raises(UpstreamError, match="volume list for atiqot"):
+        await search_iaa_impl("x")

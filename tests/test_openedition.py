@@ -483,4 +483,5 @@ async def test_search_openedition_impl_year_params_forwarded() -> None:
     assert route.called
     sent_url = str(route.calls.last.request.url)
     assert "from=2015-01-01" in sent_url
-    assert "until=2020-12-31" in sent_url
+    # ``until`` would drop old papers whose record was changed later.
+    assert "until" not in sent_url

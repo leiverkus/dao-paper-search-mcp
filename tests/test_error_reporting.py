@@ -13,7 +13,7 @@ from mcp import Client
 
 from dao_paper_search_mcp.adapters.biorxiv import EUROPEPMC_API, search_biorxiv_impl
 from dao_paper_search_mcp.adapters.crossref import CROSSREF_API
-from dao_paper_search_mcp.adapters.iaa import IAA_OAI, search_iaa_impl
+from dao_paper_search_mcp.adapters.iaa import IAA_OAI, IAA_VOLUMES, search_iaa_impl
 from dao_paper_search_mcp.adapters.ixtheo import BSZ_SRU
 from dao_paper_search_mcp.adapters.openedition import OPENEDITION_OAI, search_openedition_impl
 from dao_paper_search_mcp.adapters.propylaeum import PROPYLAEUM_OAI, search_propylaeum_impl
@@ -105,6 +105,8 @@ def _oai_error(code: str) -> str:
     )
 
 
+ATIQOT_VOLUMES = '<a href="https://publications.iaa.org.il/atiqot/vol116/iss1/">Volume 116 (2024)</a>'
+
 OAI_ADAPTERS = [
     pytest.param(search_iaa_impl, IAA_OAI, id="iaa"),
     pytest.param(search_propylaeum_impl, PROPYLAEUM_OAI, id="propylaeum"),
@@ -115,6 +117,7 @@ OAI_ADAPTERS = [
 @pytest.mark.parametrize(("search", "url"), OAI_ADAPTERS)
 @respx.mock
 async def test_oai_error_raises(search, url) -> None:
+    respx.get(IAA_VOLUMES.format(series="atiqot")).respond(200, text=ATIQOT_VOLUMES)
     respx.get(url).respond(200, text=_oai_error("badArgument"))
     with pytest.raises(UpstreamError, match="badArgument: reason"):
         await search("Negev")
@@ -123,6 +126,7 @@ async def test_oai_error_raises(search, url) -> None:
 @pytest.mark.parametrize(("search", "url"), OAI_ADAPTERS)
 @respx.mock
 async def test_oai_no_records_match_is_empty(search, url) -> None:
+    respx.get(IAA_VOLUMES.format(series="atiqot")).respond(200, text=ATIQOT_VOLUMES)
     respx.get(url).respond(200, text=_oai_error("noRecordsMatch"))
     assert await search("Negev") == []
 

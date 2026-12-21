@@ -10,9 +10,10 @@ within hours of upload and offers a real Lucene query interface.
 
 We therefore present this adapter as ``search_biorxiv`` (the source
 the agent thinks about) but call Europe PMC under the hood. The
-adapter filters results to bioRxiv/medRxiv content client-side via
-``journalTitle`` so callers don't pick up ResearchSquare / OSF /
-SSRN preprints they didn't ask for.
+adapter restricts the query to bioRxiv/medRxiv with ``PUBLISHER:`` so
+callers don't pick up Research Square / OSF / SSRN preprints they didn't
+ask for. Preprint records name their server in
+``bookOrReportDetails.publisher``; they have no ``journalTitle``.
 
 Relevance
 ---------
@@ -47,7 +48,7 @@ HTTP_TIMEOUT = 30.0
 
 _USER_AGENT = f"dao-paper-search-mcp/0.1 (+https://github.com/leiverkus/dao-paper-search-mcp; mailto:{CONTACT_EMAIL})"
 
-# Europe PMC normalises preprint server names in ``journalTitle``. We
+# Preprint server names as in ``bookOrReportDetails.publisher``. We
 # match case-insensitively to be defensive against capitalisation drift.
 _BIORXIV_NAMES = {"biorxiv"}
 _MEDRXIV_NAMES = {"medrxiv"}
@@ -129,14 +130,19 @@ def _open_access_url(record: Mapping[str, Any]) -> str | None:
     return pdf_url
 
 
-def _journal_matches(journal: str, include_medrxiv: bool) -> bool:
-    """True when ``journal`` is bioRxiv (always) or medRxiv (if requested).
+def _preprint_server(record: Mapping[str, Any]) -> str:
+    """Name of the preprint server, e.g. ``"bioRxiv"``; empty if absent."""
+    details = record.get("bookOrReportDetails") or {}
+    return (details.get("publisher") or "").strip()
 
-    Client-side filter: Europe PMC's ``SRC:PPR`` includes other preprint
-    servers (ResearchSquare, OSF, SSRN). We narrow to just the two the
-    caller asked for so the surface stays predictable.
+
+def _server_matches(server: str, include_medrxiv: bool) -> bool:
+    """True when ``server`` is bioRxiv (always) or medRxiv (if requested).
+
+    The query already restricts the server; this guards against Europe PMC
+    matching more than the exact name.
     """
-    j = journal.strip().lower()
+    j = server.lower()
     if j in _BIORXIV_NAMES:
         return True
     if include_medrxiv and j in _MEDRXIV_NAMES:
@@ -154,7 +160,7 @@ def _record_to_paper(record: Mapping[str, Any]) -> DAOPaper | None:
 
     title = _strip_markup(record.get("title")) or "(untitled)"
     abstract = _strip_markup(record.get("abstractText"))
-    journal = (record.get("journalTitle") or "").strip()
+    server = _preprint_server(record)
     author_string = (record.get("authorString") or "").strip()
     authors = _parse_author_string(author_string) if author_string else []
 
@@ -180,12 +186,9 @@ def _record_to_paper(record: Mapping[str, Any]) -> DAOPaper | None:
 
     identifiers = Identifiers(doi=doi, europepmc_id=epmc_id)
     audit = Audit(primary_source=True, aggregator=False, warn_marker=False)
-    # Preprint records have a journal name (always "bioRxiv" or
-    # "medRxiv") and a pubYear, but no formal volume/issue/page numbers.
-    # Surface the name only.
-    venue: Venue | None = None
-    if journal:
-        venue = Venue(name=journal)
+    # Preprint records have a server name ("bioRxiv" or "medRxiv") and a
+    # pubYear, but no volume/issue/page numbers. Surface the name only.
+    venue = Venue(name=server) if server else None
     inline_citation = build_inline_citation(
         authors=authors,
         year=year,
@@ -202,7 +205,7 @@ def _record_to_paper(record: Mapping[str, Any]) -> DAOPaper | None:
         title=title,
         authors=authors,
         year=year,
-        journal_or_volume=journal or None,
+        journal_or_volume=server or None,
         doi_or_id=doi_or_id,
         source="biorxiv",
         open_access_url=open_access_url,  # type: ignore[arg-type]
@@ -219,16 +222,19 @@ def _record_to_paper(record: Mapping[str, Any]) -> DAOPaper | None:
 def _build_params(
     query: str,
     max_results: int,
+    include_medrxiv: bool,
     year_from: int | None,
     year_to: int | None,
 ) -> HttpxParams:
     """Build an Europe PMC search-parameter list.
 
-    ``SRC:PPR`` restricts to preprints; we then filter to bioRxiv +
-    medRxiv client-side via ``journalTitle``. Year filtering uses
-    ``PUB_YEAR:[lo TO hi]`` in Lucene-style.
+    ``SRC:PPR`` restricts to preprints, ``PUBLISHER`` to the servers.
+    Year filtering uses ``PUB_YEAR:[lo TO hi]`` in Lucene-style.
     """
-    parts = ["SRC:PPR", f"({query})"]
+    servers = 'PUBLISHER:"bioRxiv"'
+    if include_medrxiv:
+        servers = f'({servers} OR PUBLISHER:"medRxiv")'
+    parts = ["SRC:PPR", f"({query})", servers]
     if year_from is not None or year_to is not None:
         lo = str(year_from) if year_from is not None else "1900"
         hi = str(year_to) if year_to is not None else "2099"
@@ -238,9 +244,7 @@ def _build_params(
         ("query", epmc_query),
         ("resulttype", "core"),
         ("format", "json"),
-        # ``pageSize`` is clamped 1-100 by Europe PMC; we send a bit
-        # extra to leave headroom for client-side journalTitle filtering.
-        ("pageSize", str(max(1, min(max_results * 2, 100)))),
+        ("pageSize", str(max(1, min(max_results, 100)))),
     ]
 
 
@@ -257,7 +261,7 @@ async def search_biorxiv_impl(
 
     ``client`` is injectable for tests.
     """
-    params = _build_params(query, max_results, year_from, year_to)
+    params = _build_params(query, max_results, include_medrxiv, year_from, year_to)
     log.info("biorxiv.search query=%r include_medrxiv=%s", params[0][1], include_medrxiv)
 
     async def _run(c: httpx.AsyncClient) -> list[DAOPaper]:
@@ -276,8 +280,7 @@ async def search_biorxiv_impl(
         for record in result_list:
             if not isinstance(record, dict):
                 continue
-            journal = record.get("journalTitle") or ""
-            if not _journal_matches(journal, include_medrxiv):
+            if not _server_matches(_preprint_server(record), include_medrxiv):
                 continue
             paper = _record_to_paper(record)
             if paper is not None:
@@ -311,11 +314,11 @@ def register(mcp: MCPServer) -> None:
         Harney, Reich Lab) is the canonical use case.
 
         Backend note: bioRxiv has no native free-text search API; this
-        tool queries Europe PMC (``SRC:PPR``) and filters results to
-        bioRxiv + medRxiv content client-side via ``journalTitle``.
+        tool queries Europe PMC, restricted to preprints (``SRC:PPR``) from
+        bioRxiv and medRxiv.
 
         Every bioRxiv/medRxiv record carries a DOI (form
-        ``10.1101/...``) from day one of submission, so inline citations
+        ``10.1101/...`` or ``10.64898/...``) from day one of submission, so inline citations
         almost always use the Author-Year form against ``doi.org``.
         ``publication_status`` is always ``PREPRINT``.
 
@@ -331,8 +334,7 @@ def register(mcp: MCPServer) -> None:
         Args:
             query: free-text search (Lucene-style operators ``AND``/
                 ``OR``/``NOT`` work via Europe PMC).
-            max_results: 1-50 (the upstream page is doubled internally
-                to leave headroom for the bioRxiv/medRxiv filter).
+            max_results: 1-100.
             include_medrxiv: include medRxiv preprints (default True).
                 Set False to restrict to bioRxiv only.
             year_from: lower bound publication year, inclusive.

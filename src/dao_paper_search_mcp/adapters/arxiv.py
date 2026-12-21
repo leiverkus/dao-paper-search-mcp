@@ -2,7 +2,7 @@
 
 Endpoint
 --------
-``http://export.arxiv.org/api/query`` returns an Atom XML feed. arXiv
+``https://export.arxiv.org/api/query`` returns an Atom XML feed. arXiv
 is the canonical preprint server for physics, math, CS, and (relevant
 here) the Digital-Humanities methods space — RAG / NLP / GIS / 3D
 reconstruction papers that touch archaeology rarely show up in Zenon
@@ -46,7 +46,7 @@ from ..utils.doi import normalize_doi
 
 log = logging.getLogger(__name__)
 
-ARXIV_API = "http://export.arxiv.org/api/query"
+ARXIV_API = "https://export.arxiv.org/api/query"
 HTTP_TIMEOUT = 30.0
 
 _USER_AGENT = f"dao-paper-search-mcp/0.1 (+https://github.com/leiverkus/dao-paper-search-mcp; mailto:{CONTACT_EMAIL})"

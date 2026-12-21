@@ -25,11 +25,13 @@ metadata format. Records carry:
 - ``dc:type``       — publication type
 
 No set filter is applied by default: the whole repository is specialized
-enough that a full scan is practical within the wall-clock budget. Year
-range parameters narrow the result set when provided.
+enough to be searched as a whole.
 
-Pagination uses OAI resumption tokens (100 records/page). Three-page cap
-plus a 40-second wall-clock budget matches the IAA adapter strategy.
+Pagination uses OAI resumption tokens (100 records/page, about 2 s each).
+Searches stop after three pages, or after 40 seconds when a year is given.
+The list has about 7000 records in order of upload (December 2026), so a
+search without a year sees only the oldest uploads. ``utils/oai.py`` explains
+how years are handled. The website's own search is closed to automated clients.
 
 Client-side AND-of-tokens keyword filtering across title + abstract +
 subjects + authors is applied before allocating DAOPaper objects.
@@ -39,7 +41,6 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -47,10 +48,9 @@ from mcp.server.mcpserver import MCPServer
 
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
-from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
-from ..utils.oai import raise_for_oai_error
+from ..utils.oai import harvest, raise_for_oai_error
 
 log = logging.getLogger(__name__)
 
@@ -333,21 +333,6 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     )
 
 
-def _build_initial_params(
-    year_from: int | None,
-    year_to: int | None,
-) -> HttpxParams:
-    params: HttpxParams = [
-        ("verb", "ListRecords"),
-        ("metadataPrefix", "oai_dc"),
-    ]
-    if year_from is not None:
-        params.append(("from", f"{year_from:04d}-01-01"))
-    if year_to is not None:
-        params.append(("until", f"{year_to:04d}-12-31"))
-    return params
-
-
 def _parse_page(
     xml_text: str,
     tokens: list[str],
@@ -394,35 +379,20 @@ async def search_propylaeum_impl(
     headers = {"User-Agent": _USER_AGENT, "Accept": "application/xml"}
 
     async def _run(c: httpx.AsyncClient) -> list[DAOPaper]:
-        matches: list[DAOPaper] = []
-        params = _build_initial_params(year_from, year_to)
-        deadline = time.monotonic() + _BUDGET_SECONDS
-        for page in range(_MAX_PAGES):
-            if time.monotonic() > deadline:
-                log.warning(
-                    "propylaeum.search budget %ss exceeded after %d pages; returning %d partial matches",
-                    _BUDGET_SECONDS,
-                    page,
-                    len(matches),
-                )
-                break
-            r = await c.get(PROPYLAEUM_OAI, params=params, headers=headers, timeout=HTTP_TIMEOUT)
-            r.raise_for_status()
-            page_matches, token = _parse_page(r.text, tokens)
-            matches.extend(page_matches)
-            log.info(
-                "propylaeum.search page=%d new=%d total=%d token=%s",
-                page,
-                len(page_matches),
-                len(matches),
-                bool(token),
-            )
-            if len(matches) >= max_results:
-                break
-            if not token:
-                break
-            params = [("verb", "ListRecords"), ("resumptionToken", token)]
-        return matches[:max_results]
+        return await harvest(
+            c,
+            PROPYLAEUM_OAI,
+            lambda xml: _parse_page(xml, tokens),
+            service="PropylaeumDOK OAI-PMH",
+            headers=headers,
+            timeout=HTTP_TIMEOUT,
+            set_spec=None,
+            max_results=max_results,
+            year_from=year_from,
+            year_to=year_to,
+            max_pages=_MAX_PAGES,
+            budget_seconds=_BUDGET_SECONDS,
+        )
 
     if client is not None:
         return await _run(client)
@@ -449,9 +419,18 @@ def register(mcp: MCPServer) -> None:
 
         Backend: OAI-PMH (EPrints 3.4). No set filter is applied — the
         repository is specialized enough for whole-archive keyword matching.
-        A 40-second wall-clock budget caps each call; partial matches are
-        returned when exceeded. Client-side AND-of-tokens filtering covers
-        title + abstract + subjects + authors.
+        Client-side AND-of-tokens filtering covers title + abstract +
+        subjects + authors.
+
+        **Results can be incomplete.** The server offers neither keyword nor
+        year search, so records are read in sequence and filtered here.
+        Without a year only the first 300 of about 7000 records are read, the
+        oldest uploads. With a year, reading goes on for up to 40 seconds:
+        that covers everything for ``year_from`` 2024 or later, but only about
+        the first 2000 records for earlier years, because nearly all records
+        were last changed in 2023. Hardly any of those 2000 appeared after
+        2012, so works from 2013 to 2023 are mostly out of reach. If nothing
+        matched by then, the tool reports an error instead of an empty list.
 
         Citation rendering (Schema v2): each returned ``DAOPaper`` carries an
         ``inline_citation`` block. Copy ``inline_citation.markdown`` verbatim
@@ -463,7 +442,8 @@ def register(mcp: MCPServer) -> None:
             query: free-text keywords, AND-matched. Use a handful of terms;
                 Boolean operators are not supported.
             max_results: 1–50.
-            year_from: lower bound publication year, inclusive.
+            year_from: lower bound publication year, inclusive. Records
+                without a year are left out when a year is given.
             year_to: upper bound publication year, inclusive.
         """
         return await search_propylaeum_impl(
