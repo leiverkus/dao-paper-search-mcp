@@ -304,7 +304,7 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
             token, resumed = None, False
             tally = Tally()
             continue
-        tally.add(page)
+        tally.add(page, token)
         size = max(tally.read, tally.total)
         try:
             _raise_if_too_long(lst, size)
@@ -331,8 +331,8 @@ async def _harvest_all(client: httpx.AsyncClient, lst: OaiList, owner: str) -> N
     try:
         # A few records may vanish while the list is being read. The searches then say
         # so, and the next update reads the list again. More means that it was cut off.
-        if tally.missing > 0.01 * tally.total:
-            raise UpstreamError(f"{lst.service} ended the list after {tally.read} of {tally.total} records.")
+        if not tally.complete and not 0 < tally.missing <= 0.01 * tally.total:
+            raise UpstreamError(f"{lst.service} ended the list after {tally.extent}.")
         if not tally.read:
             await _check_empty(client, lst)
     except Exception:
@@ -358,10 +358,11 @@ async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) ->
     page = await _get_page(client, lst, None, state["changed_since"])
     changed_since = _day_before(page.response_date)
     tally = Tally()
+    token: str | None = None
     while True:
-        tally.add(page)
-        if not page.token and tally.missing:
-            raise UpstreamError(f"{lst.service} ended the list of changes after {tally.read} of {tally.total} records.")
+        tally.add(page, token)
+        if not page.token and not tally.complete:
+            raise UpstreamError(f"{lst.service} ended the list of changes after {tally.extent}.")
         with _transaction() as db:
             _renew_lease(db, lst, owner)
             _store(db, lst, state["generation"], page.records)
@@ -371,7 +372,8 @@ async def _apply_changes(client: httpx.AsyncClient, lst: OaiList, owner: str) ->
                     (started_at, changed_since, extra, lst.key),
                 )
                 return
-        page = await _get_page(client, lst, page.token, None)
+        token = page.token
+        page = await _get_page(client, lst, token, None)
 
 
 def _note_failure(lst: OaiList, exc: Exception) -> None:
@@ -500,11 +502,11 @@ async def _bring_up_to_date(lists: Sequence[OaiList], wait_seconds: float) -> st
     states = [_state(lst) for lst in lists]
     updated = [lst for lst, s in zip(lists, states, strict=True) if s["generation"] is None or _update_due(s)]
     if updated:
-        done, _ = await asyncio.wait(
-            [jobs.start(lst) for lst in updated], timeout=wait_seconds, return_when=asyncio.FIRST_EXCEPTION
-        )
-        for task in done:
-            task.result()
+        tasks = [jobs.start(lst) for lst in updated]
+        await asyncio.wait(tasks, timeout=wait_seconds, return_when=asyncio.FIRST_EXCEPTION)
+        for task in tasks:  # in order, so that the same fault always gives the same error
+            if task.done():
+                task.result()
         states = [_state(lst) for lst in lists]
     if any(s["generation"] is None for s in states):
         raise IncompleteSearchError(_progress(lists, states))

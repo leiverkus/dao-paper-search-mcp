@@ -13,7 +13,7 @@ import httpx
 import pytest
 import respx
 
-from dao_paper_search_mcp.adapters.iaa import IAA_OAI, IAA_VOLUMES, search_iaa_impl
+from dao_paper_search_mcp.adapters.iaa import IAA_OAI, IAA_VOLUMES, _oai_list, _resolve_set_specs, search_iaa_impl
 from dao_paper_search_mcp.adapters.openedition import OPENEDITION_OAI, search_openedition_impl
 from dao_paper_search_mcp.adapters.propylaeum import PROPYLAEUM_OAI, search_propylaeum_impl
 from dao_paper_search_mcp.errors import PaperSearchError, UpstreamError
@@ -40,6 +40,7 @@ class FakeServer:
         self.announce_at_the_end = 0  # the same, but only on the last page
         self.shift = False  # one record is sent twice instead of another
         self.same_token = False
+        self.nothing_after: int | None = None  # offset from which on there are no records, despite a token
         self.announce = 0  # records announced in excess of those delivered
         self.hold_after: int | None = None  # requests to answer before holding back the others
         self.released = asyncio.Event()
@@ -86,6 +87,8 @@ class FakeServer:
         following = f"offset={offset + 2}" if offset + 2 < len(numbers) else ""
         if following and since:
             following += f",from={since}"
+        if self.nothing_after is not None and offset >= self.nothing_after:
+            return self._answer('<error code="noRecordsMatch"/>')
         sent = numbers[offset : offset + 2]
         if self.shift and offset == 2:
             sent[0] = numbers[1]
@@ -399,6 +402,28 @@ async def test_missing_record_is_noticed(server, oai_cache_dir, fault) -> None:
     assert "ended the list of changes after" in (papers[0].verification_note or "")
 
 
+async def test_list_broken_off_without_an_announced_size(server, oai_cache_dir) -> None:
+    server.announce_from = 99
+    server.nothing_after = 4
+    with pytest.raises(UpstreamError, match="ended the list after 4 of an unknown number of records"):
+        await search_propylaeum_impl("rom")
+    server.nothing_after = None
+    assert len(await search_propylaeum_impl("rom")) == 5
+
+    for number in (6, 7, 8):
+        server.put(number, 2020, day="2026-06-10")
+    server.nothing_after = 2
+    _age(oai_cache_dir, 3 * _DAY)
+    papers = await search_propylaeum_impl("rom")
+    assert "ended the list of changes after 2 of an unknown number" in (papers[0].verification_note or "")
+
+    # The next update starts from the same day again and finds the missing record.
+    server.nothing_after = None
+    _age(oai_cache_dir, 660)
+    papers = await search_propylaeum_impl("rom")
+    assert (len(papers), papers[0].verification_note) == (8, None)
+
+
 async def test_interrupted_harvest_counts_on(server) -> None:
     server.deleted[1] = "2026-01-01"
     server.fail_after = 2
@@ -509,6 +534,18 @@ async def test_iaa_searches_all_series_by_default(iaa) -> None:
         "cornerstone",
         "qadum",
     }
+
+
+async def test_iaa_reports_the_error_of_the_first_series(iaa) -> None:
+    """The jobs fail one after the other, some of them before the search goes on."""
+    respx.get(IAA_VOLUMES.format(series="atiqot")).respond(500)
+    respx.get(IAA_VOLUMES.format(series="qadum")).respond(404)
+    iaa.fail_after = 0  # 503
+    tasks = [oai_index._jobs().start(_oai_list(spec)) for spec in _resolve_set_specs("all")]
+    await asyncio.wait(tasks)
+    oai_index._jobs().start = lambda lst, again=False: oai_index._jobs().tasks[lst.key]
+    with pytest.raises(httpx.HTTPStatusError, match="500"):
+        await search_iaa_impl("rom")
 
 
 async def test_iaa_progress_counts_series(iaa, monkeypatch) -> None:

@@ -71,15 +71,26 @@ class Tally:
     Counted are different records: if the list shifts while it is being read,
     one record can come twice and another one not at all. The size can come
     late or change on the way, and the largest one counts.
+
+    A token promises more records. If none follow, the list was broken off,
+    unless all announced records are there already.
     """
 
     def __init__(self, total: int = 0, seen: set[str] | None = None) -> None:
         self.total = total  # 0 if unknown
         self._seen = seen or set()  # identifiers, those of deleted records included
+        self._broken_off = False
 
-    def add(self, page: Page) -> None:
-        self._seen.update(record_id(r) for r in page.records)
+    def add(self, page: Page, token: str | None) -> list[ET.Element]:
+        """Count a page, requested with ``token``. Returns the records not seen before."""
+        new = []
+        for record in page.records:
+            if record_id(record) not in self._seen:
+                self._seen.add(record_id(record))
+                new.append(record)
         self.total = max(self.total, page.total or 0)
+        self._broken_off = token is not None and not page.records and not self.total
+        return new
 
     @property
     def read(self) -> int:
@@ -88,6 +99,15 @@ class Tally:
     @property
     def missing(self) -> int:
         return max(self.total - self.read, 0)
+
+    @property
+    def complete(self) -> bool:
+        """Whether nothing is missing, once a page without a token has come."""
+        return not self.missing and not self._broken_off
+
+    @property
+    def extent(self) -> str:
+        return f"{self.read} of {self.total or 'an unknown number of'} records"
 
 
 def is_deleted(record: ET.Element) -> bool:
@@ -204,6 +224,7 @@ async def harvest(
     deadline = clock.time() + budget_seconds
     matches: list[DAOPaper] = []
     tally = Tally()
+    token: str | None = None
     pages = 0
     while True:
         try:
@@ -214,13 +235,12 @@ async def harvest(
         r.raise_for_status()
         page = read_page(r.text, service)
         pages += 1
-        tally.add(page)
-        for record in page.records:
+        for record in tally.add(page, token):
             paper = None if is_deleted(record) else to_paper(record)
             if paper is not None and in_years(paper.year, year_from, year_to):
                 matches.append(paper)
         log.info("%s page=%d matches=%d token=%s", service, pages, len(matches), bool(page.token))
-        if not page.token and not tally.missing:
+        if not page.token and tally.complete:
             found = matches[:max_results]
             if len(found) < len(matches):
                 for paper in found:
@@ -231,14 +251,16 @@ async def harvest(
             return found
         if (
             not page.token
+            or page.token == token
             or len(matches) >= max_results
             or clock.time() > deadline
             or (not by_year and pages >= max_pages)
         ):
             break
-        params = next_page_params(page.token)
+        token = page.token
+        params = next_page_params(token)
 
-    extent = f"{service}: only {tally.read} of {tally.total or 'an unknown number of'} records were searched"
+    extent = f"{service}: only {tally.extent} were searched"
     if not matches:
         raise IncompleteSearchError(f"{extent}, without a match. The rest was not read; this is not an empty result.")
     for paper in matches:
