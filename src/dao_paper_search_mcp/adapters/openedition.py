@@ -42,20 +42,20 @@ Sets
 - ``all``                 — both journals and books (no set filter).
 - ``blogs``               — Hypotheses blog posts (avoid for literature search).
 
-Pagination uses OAI resumption tokens (100 records/page). Three-page cap +
-40-second wall-clock budget.
+Pagination uses OAI resumption tokens (100 records/page, about 1 s each).
+Searches stop after three pages, or after 40 seconds when a year is given.
 
 Client-side AND-of-tokens keyword filtering across title + abstract +
-subjects + authors. The OAI-PMH protocol offers no server-side keyword search;
-year range parameters (``from``/``until``) narrow the date window to reduce
-the candidate set.
+subjects + authors. The OAI-PMH protocol offers no server-side keyword search
+and no publication-year filter; ``utils/oai.py`` explains how years are
+handled. The ``journals`` set has about 436,000 records in no useful order
+(December 2026), so searches in it only ever see a small part.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-import time
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -63,10 +63,9 @@ from mcp.server.mcpserver import MCPServer
 
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus
-from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
-from ..utils.oai import raise_for_oai_error
+from ..utils.oai import harvest, raise_for_oai_error
 
 log = logging.getLogger(__name__)
 
@@ -304,24 +303,6 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     )
 
 
-def _build_initial_params(
-    set_spec: str | None,
-    year_from: int | None,
-    year_to: int | None,
-) -> HttpxParams:
-    params: HttpxParams = [
-        ("verb", "ListRecords"),
-        ("metadataPrefix", "oai_dc"),
-    ]
-    if set_spec:
-        params.append(("set", set_spec))
-    if year_from is not None:
-        params.append(("from", f"{year_from:04d}-01-01"))
-    if year_to is not None:
-        params.append(("until", f"{year_to:04d}-12-31"))
-    return params
-
-
 def _parse_page(
     xml_text: str,
     tokens: list[str],
@@ -371,35 +352,20 @@ async def search_openedition_impl(
     headers = {"User-Agent": _USER_AGENT, "Accept": "application/xml"}
 
     async def _run(c: httpx.AsyncClient) -> list[DAOPaper]:
-        matches: list[DAOPaper] = []
-        params = _build_initial_params(set_spec, year_from, year_to)
-        deadline = time.monotonic() + _BUDGET_SECONDS
-        for page in range(_MAX_PAGES):
-            if time.monotonic() > deadline:
-                log.warning(
-                    "openedition.search budget %ss exceeded after %d pages; returning %d partial matches",
-                    _BUDGET_SECONDS,
-                    page,
-                    len(matches),
-                )
-                break
-            r = await c.get(OPENEDITION_OAI, params=params, headers=headers, timeout=HTTP_TIMEOUT)
-            r.raise_for_status()
-            page_matches, token = _parse_page(r.text, tokens)
-            matches.extend(page_matches)
-            log.info(
-                "openedition.search page=%d new=%d total=%d token=%s",
-                page,
-                len(page_matches),
-                len(matches),
-                bool(token),
-            )
-            if len(matches) >= max_results:
-                break
-            if not token:
-                break
-            params = [("verb", "ListRecords"), ("resumptionToken", token)]
-        return matches[:max_results]
+        return await harvest(
+            c,
+            OPENEDITION_OAI,
+            lambda xml: _parse_page(xml, tokens),
+            service="OpenEdition OAI-PMH",
+            headers=headers,
+            timeout=HTTP_TIMEOUT,
+            set_spec=set_spec,
+            max_results=max_results,
+            year_from=year_from,
+            year_to=year_to,
+            max_pages=_MAX_PAGES,
+            budget_seconds=_BUDGET_SECONDS,
+        )
 
     if client is not None:
         return await _run(client)
@@ -427,14 +393,19 @@ def register(mcp: MCPServer) -> None:
         Primarily French- and English-language content.
 
         Backend: OAI-PMH 2.0 (``metadata.openedition.org/oai``, CC0 metadata).
-        Server-side filtering by collection and year range; client-side
-        AND-of-tokens keyword matching. A 40-second wall-clock budget caps
-        each call; partial results are returned when exceeded.
+        Server-side filtering by collection; client-side AND-of-tokens keyword
+        matching and year filtering.
 
-        **Tip for sparse queries:** Combine with a year range (``year_from`` /
-        ``year_to``) to keep the candidate set tractable — without a year
-        filter the adapter scans up to 300 records from the most recently
-        indexed content.
+        **Results are usually incomplete.** The server offers neither keyword
+        nor year search, so records are read in sequence and filtered here.
+        Without a year 300 records are read, with a year as many as fit into
+        40 seconds (a few thousand), out of about 436,000 in ``"journals"``.
+        If nothing in the requested years matched by then, the tool reports
+        an error instead of an empty list.
+
+        **To search a journal completely**, pass its set as ``collection``,
+        e.g. ``"journals:syria"``, together with a year range
+        (``year_from=1900`` for all years).
 
         Citation rendering (Schema v2): copy ``inline_citation.markdown``
         verbatim for in-text citations; copy
@@ -448,7 +419,10 @@ def register(mcp: MCPServer) -> None:
             collection: ``"journals"`` (default) | ``"books"`` | ``"all"``
                 (journals + books, no set filter). ``"blogs"``/``"events"``
                 also accepted but rarely useful for academic literature.
-            year_from: lower bound publication year, inclusive.
+                Single journals: ``"journals:<name>"``, with the name from
+                the journal's URL (``journals.openedition.org/<name>``).
+            year_from: lower bound publication year, inclusive. Records
+                without a year are left out when a year is given.
             year_to: upper bound publication year, inclusive.
         """
         return await search_openedition_impl(

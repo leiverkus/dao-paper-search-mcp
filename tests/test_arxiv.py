@@ -66,6 +66,11 @@ EMPTY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+def test_api_url_is_https() -> None:
+    """Plain http answers 301, which httpx does not follow."""
+    assert ARXIV_API.startswith("https://")
+
+
 def test_extract_arxiv_id_new_form_strips_version() -> None:
     assert _extract_arxiv_id("http://arxiv.org/abs/2401.01234v2") == "2401.01234"
     assert _extract_arxiv_id("https://arxiv.org/abs/2401.01234") == "2401.01234"

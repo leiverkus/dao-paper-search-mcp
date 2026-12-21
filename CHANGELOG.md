@@ -35,9 +35,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`search_biorxiv`) are now raised. `resolve_author` says so when Wikidata or GND
   could not be queried, instead of "No match".
 
+- **`search_biorxiv` always returned `[]`.** It looked for the server name in
+  `journalTitle`, which Europe PMC does not send for preprints. The query is now
+  restricted to bioRxiv and medRxiv on the server (`PUBLISHER:`), and the name is read
+  from `bookOrReportDetails.publisher`.
+- **`search_arxiv` failed on every call.** The API answers plain `http` with a redirect
+  that was not followed. The adapter now uses `https`.
+- **`year_from`/`year_to` did not filter by publication year** in `search_propylaeum`,
+  `search_openedition` and `search_iaa`. They were sent as OAI-PMH `from`/`until`, which
+  compare the date a record was last changed. The publication year is now checked on each
+  record; records without a year are left out when a year is given. `from` is still sent to
+  skip older records, `until` no longer is, because it hid old papers with a recent change.
+- **`search_iaa` reported wrong years for ʿAtiqot and Cornerstone.** The portal gives the
+  day of upload as the date; only 217 of 1437 ʿAtiqot records carried the right year. The
+  year now comes from the portal's volume list.
+
+### Changed
+
+- With a year, `search_propylaeum`, `search_openedition` and `search_iaa` read records for
+  up to 40 seconds instead of three pages. If that is not enough to find a match, they
+  report an error instead of `[]`. The docstrings state how much of each catalogue a
+  search can reach.
+
 ### Added
 
-- Live tests for the SRU queries (`tests/test_sru_live.py`), deselected in CI.
+- Live tests for the SRU queries (`tests/test_sru_live.py`) and for the faults above
+  (`tests/test_adapters_live.py`), deselected in CI.
 
 ## [1.2.0] - 2026-10-27
 

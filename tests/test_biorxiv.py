@@ -1,7 +1,8 @@
 """Tests for the bioRxiv (+ medRxiv) adapter.
 
-The fixture below is shape-faithful to the real Europe PMC
-``SRC:PPR`` response (probed 2026-05-15).
+The fixtures below follow the real Europe PMC ``SRC:PPR`` response (probed
+2026-12-21): the server name is in ``bookOrReportDetails.publisher``, and
+preprints have no ``journalTitle``.
 """
 
 from __future__ import annotations
@@ -14,10 +15,10 @@ from dao_paper_search_mcp.adapters.biorxiv import (
     EUROPEPMC_API,
     _build_params,
     _doi_from_record,
-    _journal_matches,
     _open_access_url,
     _parse_author_string,
     _record_to_paper,
+    _server_matches,
     _strip_markup,
     search_biorxiv_impl,
 )
@@ -31,7 +32,7 @@ LAZARIDIS_BIORXIV = {
     "doi": "10.1101/2024.01.15.575707",
     "title": "Ancient DNA from the Iron Age Southern Levant",
     "authorString": "Lazaridis I, Patterson N, Reich D",
-    "journalTitle": "bioRxiv",
+    "bookOrReportDetails": {"publisher": "bioRxiv", "yearOfPublication": 2024},
     "pubYear": "2024",
     "firstPublicationDate": "2024-01-15",
     "abstractText": "We report <em>aDNA</em> from Iron Age contexts in the southern Levant.",
@@ -51,7 +52,7 @@ MEDRXIV_RECORD = {
     "doi": "10.1101/2024.02.20.999999",
     "title": "Paleopathology of Iron Age Skeletons",
     "authorString": "Müller A, Schmidt B",
-    "journalTitle": "medRxiv",
+    "bookOrReportDetails": {"publisher": "medRxiv", "yearOfPublication": 2024},
     "pubYear": "2024",
     "fullTextUrlList": {
         "fullTextUrl": [
@@ -63,14 +64,14 @@ MEDRXIV_RECORD = {
     },
 }
 
-# A ResearchSquare preprint — SRC:PPR returns these too; should be
+# A Research Square preprint — SRC:PPR returns these too; should be
 # filtered out client-side.
 RESEARCHSQUARE_RECORD = {
     "id": "PPR333444",
     "doi": "10.21203/rs.3.rs-12345/v1",
-    "title": "A ResearchSquare preprint that should be filtered out",
+    "title": "A Research Square preprint that should be filtered out",
     "authorString": "Someone E",
-    "journalTitle": "ResearchSquare",
+    "bookOrReportDetails": {"publisher": "Research Square", "yearOfPublication": 2024},
     "pubYear": "2024",
 }
 
@@ -133,45 +134,47 @@ def test_open_access_url_returns_none_when_no_pdf() -> None:
     assert _open_access_url({}) is None
 
 
-def test_journal_matches_biorxiv_always_included() -> None:
-    assert _journal_matches("bioRxiv", include_medrxiv=False) is True
-    assert _journal_matches("biorxiv", include_medrxiv=False) is True  # case-insens
-    assert _journal_matches("bioRxiv", include_medrxiv=True) is True
+def test_server_matches_biorxiv_always_included() -> None:
+    assert _server_matches("bioRxiv", include_medrxiv=False) is True
+    assert _server_matches("biorxiv", include_medrxiv=False) is True  # case-insens
+    assert _server_matches("bioRxiv", include_medrxiv=True) is True
 
 
-def test_journal_matches_medrxiv_gated_by_flag() -> None:
-    assert _journal_matches("medRxiv", include_medrxiv=True) is True
-    assert _journal_matches("medRxiv", include_medrxiv=False) is False
+def test_server_matches_medrxiv_gated_by_flag() -> None:
+    assert _server_matches("medRxiv", include_medrxiv=True) is True
+    assert _server_matches("medRxiv", include_medrxiv=False) is False
 
 
-def test_journal_matches_other_preprint_servers_excluded() -> None:
-    assert _journal_matches("ResearchSquare", include_medrxiv=True) is False
-    assert _journal_matches("SSRN", include_medrxiv=True) is False
-    assert _journal_matches("OSF Preprints", include_medrxiv=True) is False
+def test_server_matches_other_preprint_servers_excluded() -> None:
+    assert _server_matches("Research Square", include_medrxiv=True) is False
+    assert _server_matches("SSRN", include_medrxiv=True) is False
+    assert _server_matches("OSF Preprints", include_medrxiv=True) is False
 
 
 def test_build_params_basic() -> None:
-    params = _build_params("aDNA Levant", 10, None, None)
+    params = _build_params("aDNA Levant", 10, True, None, None)
     query = next(v for k, v in params if k == "query")
     assert "SRC:PPR" in query
     assert "(aDNA Levant)" in query
+    assert '(PUBLISHER:"bioRxiv" OR PUBLISHER:"medRxiv")' in query
     assert ("resulttype", "core") in params
     assert ("format", "json") in params
 
 
 def test_build_params_year_filter() -> None:
-    query = next(v for k, v in _build_params("x", 5, 2020, 2024) if k == "query")
+    query = next(v for k, v in _build_params("x", 5, True, 2020, 2024) if k == "query")
     assert "PUB_YEAR:[2020 TO 2024]" in query
 
 
-def test_build_params_page_size_has_headroom_for_filtering() -> None:
-    """The upstream page is doubled so we have headroom after the
-    client-side bioRxiv/medRxiv filter trims ResearchSquare hits."""
-    params = _build_params("x", 10, None, None)
-    assert ("pageSize", "20") in params
-    # And clamped at 100.
-    params = _build_params("x", 60, None, None)
-    assert ("pageSize", "100") in params
+def test_build_params_without_medrxiv() -> None:
+    query = next(v for k, v in _build_params("x", 5, False, None, None) if k == "query")
+    assert 'PUBLISHER:"bioRxiv"' in query
+    assert "medRxiv" not in query
+
+
+def test_build_params_page_size_is_clamped() -> None:
+    assert ("pageSize", "10") in _build_params("x", 10, True, None, None)
+    assert ("pageSize", "100") in _build_params("x", 200, True, None, None)
 
 
 def test_record_to_paper_biorxiv_doi_form() -> None:
@@ -244,7 +247,7 @@ async def test_search_biorxiv_impl_happy_path() -> None:
 @pytest.mark.asyncio
 @respx.mock
 async def test_search_biorxiv_impl_filters_out_non_target_servers() -> None:
-    """Europe PMC's SRC:PPR also returns ResearchSquare etc. — must be filtered."""
+    """Should Europe PMC ignore PUBLISHER, other servers must still not get through."""
     respx.get(EUROPEPMC_API).mock(
         return_value=httpx.Response(
             200,
@@ -257,8 +260,8 @@ async def test_search_biorxiv_impl_filters_out_non_target_servers() -> None:
     results = await search_biorxiv_impl("anything", max_results=10)
     sources = {p.journal_or_volume for p in results}
     assert sources == {"bioRxiv", "medRxiv"}
-    # ResearchSquare is filtered out.
-    assert all(p.journal_or_volume != "ResearchSquare" for p in results)
+    # Research Square is filtered out.
+    assert all(p.journal_or_volume != "Research Square" for p in results)
 
 
 @pytest.mark.asyncio
@@ -281,7 +284,7 @@ async def test_search_biorxiv_impl_include_medrxiv_false_drops_medrxiv() -> None
 @pytest.mark.asyncio
 @respx.mock
 async def test_search_biorxiv_impl_respects_max_results_after_filter() -> None:
-    """max_results applies AFTER the journalTitle filter, not before."""
+    """max_results applies AFTER the server filter, not before."""
     respx.get(EUROPEPMC_API).mock(
         return_value=httpx.Response(
             200,
@@ -300,7 +303,7 @@ async def test_search_biorxiv_impl_respects_max_results_after_filter() -> None:
     )
     results = await search_biorxiv_impl("anything", max_results=2)
     assert len(results) == 2
-    # All passing items are bioRxiv/medRxiv (ResearchSquare gets dropped first).
+    # All passing items are bioRxiv/medRxiv (Research Square gets dropped first).
     assert all(p.journal_or_volume in {"bioRxiv", "medRxiv"} for p in results)
 
 

@@ -18,20 +18,27 @@ embedded in ``dc:identifier`` as ``info:doi/...``.
 So this adapter:
 
 1. Calls ``verb=ListRecords&metadataPrefix=oai_dc`` with required
-   ``set=`` (collection filter) and optional ``from=``/``until=``
-   (year range). The set filter is required in practice because the
+   ``set=`` (collection filter) and optional ``from=`` (see
+   ``utils/oai.py`` on years). The set filter is required in practice because the
    no-set path on the IAA OAI server takes 30+ s per page, exceeding
    typical MCP tool-call timeouts. We default to ``publication:atiqot``
    when no collection is provided; ``collection="all"`` opts in to the
    slow whole-archive scan.
-2. Paginates via ``resumptionToken``, capped by both a page count
-   (3 pages = ~300 records) and a 40 s wall-clock budget. When the
-   budget is exhausted we return whatever matches we have so far,
-   with a warning logged — partial results beat timeout errors.
+2. Paginates via ``resumptionToken``, up to 3 pages (~300 records), or
+   for 40 s when a year is given. Matches found until then are returned;
+   none at all in the requested years is an error, not an empty list.
 3. Parses Dublin Core XML into ``DAOPaper``.
 4. Filters client-side: every query token must appear in title +
    description + subject + authors. AND-of-tokens, case-insensitive.
 5. Returns up to ``max_results`` matches.
+
+Publication years
+-----------------
+For ʿAtiqot and Cornerstone ``dc:date`` is the day an article was uploaded to
+the portal, or a broken value (1905). Of 1437 ʿAtiqot records only 217 carried
+the right year (December 2026), and no other metadata format has it. The
+portal's volume list ("Volume 45 (2004)") does, so the year is looked up there
+by the volume in the article URL. The other series have correct dates.
 
 No more ``IAAUnavailableError``; the MVP-incomplete asterisk is gone.
 
@@ -45,22 +52,22 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 import xml.etree.ElementTree as ET
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 
+from ..errors import UpstreamError
 from ..inline_citation import build_inline_citation
 from ..models import Audit, DAOPaper, Identifiers, PublicationStatus, Venue
-from ..utils import HttpxParams
 from ..utils.contact import CONTACT_EMAIL
 from ..utils.doi import normalize_doi
-from ..utils.oai import raise_for_oai_error
+from ..utils.oai import harvest, raise_for_oai_error
 
 log = logging.getLogger(__name__)
 
 IAA_OAI = "https://publications.iaa.org.il/do/oai/"
+IAA_VOLUMES = "https://publications.iaa.org.il/{series}/all_issues.html"
 
 # Per-request timeout. Atiqot+year-filter queries empirically take
 # 17-25 s on the live OAI server (probed 2026-05-15), so the per-call
@@ -70,9 +77,8 @@ HTTP_TIMEOUT = 30.0
 
 _USER_AGENT = f"dao-paper-search-mcp/0.6 (+https://github.com/leiverkus/dao-paper-search-mcp; mailto:{CONTACT_EMAIL})"
 
-# Pagination safety cap. With each page costing 5-25 s on the live OAI
-# server, three pages caps the worst-case at ~75 s in absolute terms —
-# but the wall-clock budget below kicks in much earlier.
+# Page cap for searches without a year. With a year only the wall-clock
+# budget below applies, see ``utils/oai.py``.
 _MAX_PAGES = 3
 
 # Overall budget per call. When elapsed time crosses this line we stop
@@ -102,6 +108,15 @@ _COLLECTIONS: dict[str, str] = {
     "cornerstone": "publication:cornerstone",
 }
 
+# Series whose ``dc:date`` is not the publication year (see module docstring).
+_SERIES_WITHOUT_YEAR = ("atiqot", "cornerstone")
+
+# ``<a href=".../atiqot/vol45/iss1/">Volume 45 (2004)</a>`` on all_issues.html
+_VOLUME_YEAR_RE = re.compile(r"/(\w+)/vol(\w+)/[^\"]*\"[^>]*>\s*Volume [^<]*\((\d{4})\)")
+
+# (series slug, volume) → publication year
+VolumeYears = dict[tuple[str, str], int]
+
 # Atom / Dublin Core namespaces. We pass these to findall().
 _NS = {
     "oai": "http://www.openarchives.org/OAI/2.0/",
@@ -130,9 +145,7 @@ def _resolve_set_spec(collection: str | None) -> str | None:
     if not s:
         return _COLLECTIONS[_DEFAULT_COLLECTION]
     if s == "all":
-        # Explicit opt-in to the slow whole-archive scan. The caller
-        # is responsible for narrowing via year_from/year_to to keep
-        # the request inside the wall-clock budget.
+        # Explicit opt-in to the slow whole-archive scan.
         return None
     if s in _COLLECTIONS:
         return _COLLECTIONS[s]
@@ -242,6 +255,37 @@ def _extract_year(date_text: str | None) -> int | None:
     return None
 
 
+async def _fetch_volume_years(c: httpx.AsyncClient, set_spec: str | None, headers: dict[str, str]) -> VolumeYears:
+    """Read the publication years of the volumes a search in ``set_spec`` can return."""
+    years: VolumeYears = {}
+    for series in _SERIES_WITHOUT_YEAR:
+        if set_spec not in (None, f"publication:{series}"):
+            continue
+        r = await c.get(
+            IAA_VOLUMES.format(series=series),
+            headers={**headers, "Accept": "text/html"},
+            timeout=HTTP_TIMEOUT,
+        )
+        r.raise_for_status()
+        found = {(slug, vol): int(year) for slug, vol, year in _VOLUME_YEAR_RE.findall(r.text) if slug == series}
+        if not found:
+            raise UpstreamError(f"The IAA volume list for {series} could not be read; publication years are unknown.")
+        years.update(found)
+    return years
+
+
+def _publication_year(date_text: str | None, landing_url: str | None, volume_years: VolumeYears) -> int | None:
+    """Year from the volume list where ``dc:date`` is unusable, else from ``dc:date``.
+
+    A volume missing from the list yields ``None``, never the upload year.
+    """
+    series = (_pub_id_from_landing(landing_url) or "").split("/", 1)[0]
+    if series not in _SERIES_WITHOUT_YEAR:
+        return _extract_year(date_text)
+    venue = _build_venue(landing_url)
+    return volume_years.get((series, venue.volume)) if venue and venue.volume else None
+
+
 def _query_tokens(query: str) -> list[str]:
     """Split a search query into lowercase tokens for AND filtering."""
     return [t for t in re.split(r"\s+", query.strip().lower()) if t]
@@ -266,7 +310,7 @@ def _record_matches(
     return all(tok in haystack for tok in tokens)
 
 
-def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
+def _record_to_paper(record: ET.Element, tokens: list[str], volume_years: VolumeYears) -> DAOPaper | None:
     """Convert one ``<record>`` to a ``DAOPaper`` if it passes the keyword filter."""
     metadata = record.find("oai:metadata", _NS)
     if metadata is None:
@@ -295,12 +339,10 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     if not _record_matches(tokens, title, description, subjects, creators):
         return None
 
-    date_el = dc.find("dc:date", _NS)
-    year = _extract_year(date_el.text if date_el is not None else None)
-
     identifier_texts = [(e.text or "") for e in dc.findall("dc:identifier", _NS) if e is not None and e.text]
     doi, landing_url, pdf_url = _classify_identifiers(identifier_texts)
     iaa_pub_id = _pub_id_from_landing(landing_url)
+    year = _publication_year(dc.findtext("dc:date", None, _NS), landing_url, volume_years)
 
     # Pick the canonical legacy ``doi_or_id`` and landing for the
     # DAOPaper. DOI > IAA-path > OAI header identifier (last resort).
@@ -354,28 +396,10 @@ def _record_to_paper(record: ET.Element, tokens: list[str]) -> DAOPaper | None:
     )
 
 
-def _build_initial_params(
-    set_spec: str | None,
-    year_from: int | None,
-    year_to: int | None,
-) -> HttpxParams:
-    """First-page OAI parameters. ``resumptionToken`` calls replace these."""
-    params: HttpxParams = [
-        ("verb", "ListRecords"),
-        ("metadataPrefix", "oai_dc"),
-    ]
-    if set_spec:
-        params.append(("set", set_spec))
-    if year_from is not None:
-        params.append(("from", f"{year_from:04d}-01-01"))
-    if year_to is not None:
-        params.append(("until", f"{year_to:04d}-12-31"))
-    return params
-
-
 def _parse_page(
     xml_text: str,
     tokens: list[str],
+    volume_years: VolumeYears,
 ) -> tuple[list[DAOPaper], str | None]:
     """Parse one OAI-PMH response page.
 
@@ -393,7 +417,7 @@ def _parse_page(
         header = record.find("oai:header", _NS)
         if header is not None and header.get("status") == "deleted":
             continue
-        paper = _record_to_paper(record, tokens)
+        paper = _record_to_paper(record, tokens, volume_years)
         if paper is not None:
             matches.append(paper)
     token_el = list_records.find("oai:resumptionToken", _NS)
@@ -432,36 +456,21 @@ async def search_iaa_impl(
     headers = {"User-Agent": _USER_AGENT, "Accept": "application/xml"}
 
     async def _run(c: httpx.AsyncClient) -> list[DAOPaper]:
-        matches: list[DAOPaper] = []
-        params: HttpxParams = _build_initial_params(set_spec, year_from, year_to)
-        deadline = time.monotonic() + _BUDGET_SECONDS
-        for page in range(_MAX_PAGES):
-            if time.monotonic() > deadline:
-                log.warning(
-                    "iaa.search budget %ss exceeded after %d pages; returning %d partial matches",
-                    _BUDGET_SECONDS,
-                    page,
-                    len(matches),
-                )
-                break
-            r = await c.get(IAA_OAI, params=params, headers=headers, timeout=HTTP_TIMEOUT)
-            r.raise_for_status()
-            page_matches, token = _parse_page(r.text, tokens)
-            matches.extend(page_matches)
-            log.info(
-                "iaa.search page=%d new_matches=%d total=%d token=%s",
-                page,
-                len(page_matches),
-                len(matches),
-                bool(token),
-            )
-            if len(matches) >= max_results:
-                break
-            if not token:
-                break
-            # Subsequent pages use ONLY verb + resumptionToken.
-            params = [("verb", "ListRecords"), ("resumptionToken", token)]
-        return matches[:max_results]
+        volume_years = await _fetch_volume_years(c, set_spec, headers)
+        return await harvest(
+            c,
+            IAA_OAI,
+            lambda xml: _parse_page(xml, tokens, volume_years),
+            service="IAA OAI-PMH",
+            headers=headers,
+            timeout=HTTP_TIMEOUT,
+            set_spec=set_spec,
+            max_results=max_results,
+            year_from=year_from,
+            year_to=year_to,
+            max_pages=_MAX_PAGES,
+            budget_seconds=_BUDGET_SECONDS,
+        )
 
     if client is not None:
         return await _run(client)
@@ -488,19 +497,24 @@ def register(mcp: MCPServer) -> None:
         2000 onwards.
 
         Backend: OAI-PMH (``/do/oai/``). Server-side filtering by
-        collection and year range; client-side AND-of-tokens keyword
+        collection; client-side year filtering and AND-of-tokens keyword
         matching against title + description + subject + authors. The
         underlying Solr full-text search is not exposed publicly.
+
+        **Results can be incomplete.** Records are read in sequence, by
+        date of upload. Without a year only the first 300 are read. With a
+        year, reading goes on for up to 40 s; ʿAtiqot (about 1400 records,
+        75 s) cannot be read completely in that time, so matches may be
+        missing. If nothing in the requested years matched by then, the
+        tool reports an error instead of an empty list.
 
         Performance note: the OAI server is slow when no set filter is
         applied (~30 s per page of 100 records). The adapter therefore
         defaults to ``collection="atiqot"`` (the IAA's primary journal,
-        ~5-25 s per page depending on year range) when no collection
-        is specified. To search the entire archive, pass
-        ``collection="all"`` explicitly — and always combine with a
-        ``year_from``/``year_to`` window. A 40 s wall-clock budget
-        applies: when exhausted, partial matches are returned with a
-        warning logged (better than a timeout error).
+        ~5 s per page) when no collection is specified. To search the
+        entire archive, pass ``collection="all"`` explicitly. That reads
+        only a few pages in 40 s, so searching the collections one by
+        one finds more.
 
         Citation rendering (Schema v2): each returned ``DAOPaper``
         carries an ``inline_citation`` block. Copy
@@ -522,10 +536,10 @@ def register(mcp: MCPServer) -> None:
                 Other friendly names: ``"ha-esi"`` | ``"ha-hebrew"`` |
                 ``"esi-english"`` | ``"iaa-books"`` | ``"favissa"`` |
                 ``"cornerstone"`` | ``"ha-esi-bilingual"``. Pass
-                ``"all"`` for whole-archive scans (slow; pair with
-                year filter). Raw OAI setSpec (``"publication:xxx"``)
+                ``"all"`` for whole-archive scans (slow, see above). Raw OAI setSpec (``"publication:xxx"``)
                 also accepted.
-            year_from: lower bound publication year, inclusive.
+            year_from: lower bound publication year, inclusive. Records
+                without a year are left out when a year is given.
             year_to: upper bound publication year, inclusive.
         """
         return await search_iaa_impl(
