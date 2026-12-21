@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
+PropylaeumDOK, IAA Publications and single OpenEdition journals are now searched
+completely, from a local index that the first search builds. **Negative findings from
+`search_propylaeum`, `search_iaa` or `search_openedition` obtained with 1.2.1 or earlier
+should be repeated:** without a year only 300 records were read, and `search_iaa` looked
+only in ʿAtiqot unless another series was named. Tool names and response schemas are
+unchanged; `collection` of `search_iaa` now defaults to all series.
+
 ### Added
 
 - **`search_propylaeum` and `search_iaa` search their whole catalogue**, and
